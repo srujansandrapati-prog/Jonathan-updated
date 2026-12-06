@@ -1,0 +1,88 @@
+name: Build Jonathan Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_label:
+        description: 'APK Version Label (e.g., v3.2)'
+        required: false
+        default: 'v3.2'
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install Capacitor & Native Plugins
+        run: npm install
+
+      - name: Prepare Android app assets into www/
+        run: npm run prepare-web
+
+      - name: Add Android platform & sync plugins
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Add Android Permissions & Android 11+ TTS/Mic Queries
+        run: |
+          node -e '
+            const fs = require("fs");
+            const p = "android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(p, "utf8");
+            const perms = [
+              "android.permission.POST_NOTIFICATIONS",
+              "android.permission.SCHEDULE_EXACT_ALARM",
+              "android.permission.USE_EXACT_ALARM",
+              "android.permission.VIBRATE",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.WAKE_LOCK"
+            ];
+            for (const perm of perms) {
+              if (!xml.includes(perm)) {
+                xml = xml.replace("<application", `    <uses-permission android:name="${perm}" />\n\n    <application`);
+              }
+            }
+            const queriesBlock = `    <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>\n`;
+            if (!xml.includes("android.intent.action.TTS_SERVICE")) {
+              xml = xml.replace("</manifest>", `${queriesBlock}</manifest>`);
+            }
+            fs.writeFileSync(p, xml, "utf8");
+            console.log("Updated AndroidManifest.xml successfully.");
+          '
+
+      - name: Build Debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Jonathan-${{ inputs.version_label || 'v3.2' }}-Android-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
