@@ -59,16 +59,9 @@ jobs:
                 xml = xml.replace("<application", `    <uses-permission android:name="${perm}" />\n\n    <application`);
               }
             }
-            const queriesBlock = `    <queries>
-        <intent>
-            <action android:name="android.intent.action.TTS_SERVICE" />
-        </intent>
-        <intent>
-            <action android:name="android.speech.RecognitionService" />
-        </intent>
-    </queries>\n`;
+            const queriesBlock = "    <queries>\n        <intent><action android:name=\"android.intent.action.TTS_SERVICE\" /></intent>\n        <intent><action android:name=\"android.speech.RecognitionService\" /></intent>\n    </queries>\n";
             if (!xml.includes("android.intent.action.TTS_SERVICE")) {
-              xml = xml.replace("</manifest>", `${queriesBlock}</manifest>`);
+              xml = xml.replace("</manifest>", queriesBlock + "</manifest>");
             }
             fs.writeFileSync(p, xml, "utf8");
             console.log("Updated AndroidManifest.xml successfully.");
