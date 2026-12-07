@@ -280,6 +280,8 @@
     .stat-value { font-size: 1.15rem; font-weight: 700; color: var(--primary); margin-top: 2px; }
 
     /* Sub-nav Pills (More Tab) */
+    .sub-tabs-bar.cols-3 { grid-template-columns: repeat(3, 1fr); }
+
     .sub-tabs-bar {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -832,7 +834,7 @@
 <body>
   <div id="app"></div>
 
-  <!-- Core Language, Content Sync & Chat Engines + Feature Modules (v3.3 Android App) -->
+  <!-- Core Language, Content Sync & Chat Engines + Feature Modules (v3.4 Android App) -->
   <script src="./lang.js?v=2.6"></script>
   <script src="./content-sync.js?v=3.2"></script>
   <script src="./chat.js?v=2.9"></script>
@@ -842,9 +844,10 @@
   <script src="./word.js?v=2.6"></script>
   <script src="./voice.js?v=3.1"></script>
   <script src="./routine.js?v=2.6"></script>
-  <script src="./tools.js?v=3.3"></script>
-  <script src="./alarms.js?v=3.3"></script>
-  <script type="module" src="./brain-bridge.js?v=3.0"></script>
+  <script src="./companion.js?v=3.4"></script>
+  <script src="./tools.js?v=3.4"></script>
+  <script src="./alarms.js?v=3.4"></script>
+  <script type="module" src="./brain-bridge.js?v=3.4"></script>
 
   <script>
     /* ============================================================
@@ -864,7 +867,7 @@
     /* ============================================================
        1. PLATFORM & LOCAL DATABASE LAYER (7 TABLES - READY FOR SQLITE)
        ============================================================ */
-    const APP_VERSION = 'v3.3';
+    const APP_VERSION = 'v3.4';
     const NAV_STATE_KEY = 'jonathan_nav_state_v1';
     const DB_NAME = 'jonathan_local_db';
     const DB_VERSION = 1;
@@ -1054,12 +1057,17 @@
           flags: {
             alarm: Boolean(slotInput.flags?.alarm),
             diary: Boolean(slotInput.flags?.diary),
-            timer: Boolean(slotInput.flags?.timer)
+            timer: Boolean(slotInput.flags?.timer),
+            fullScreenReminder: Boolean(slotInput.flags?.fullScreenReminder)
           },
           alarmConfig: {
             challenge: slotInput.alarmConfig?.challenge || 'math',
             difficulty: slotInput.alarmConfig?.difficulty || 'medium',
             ringtoneMediaId: slotInput.alarmConfig?.ringtoneMediaId || ''
+          },
+          reminderConfig: {
+            soundType: slotInput.reminderConfig?.soundType || 'ringtone',
+            ringtoneMediaId: slotInput.reminderConfig?.ringtoneMediaId || ''
           },
           createdAt: existing?.createdAt || nowIso,
           updatedAt: nowIso
@@ -1103,7 +1111,7 @@
       activeTab: VALID_TAB_IDS.has(restoredNav.activeTab) ? restoredNav.activeTab : 'today',
       todaySubView: restoredNav.todaySubView === 'alarms' ? 'alarms' : 'schedule',
       diarySubView: restoredNav.diarySubView === 'prayers' ? 'prayers' : 'book',
-      moreSubView: restoredNav.moreSubView === 'system' ? 'system' : 'history',
+      moreSubView: ['hub', 'history', 'system'].includes(restoredNav.moreSubView) ? restoredNav.moreSubView : 'hub',
       sidebarCollapsed: Boolean(restoredNav.sidebarCollapsed),
       dbReady: false,
       dbError: null,
@@ -1222,6 +1230,19 @@
       render();
     }
 
+    function openCompanionHub(subTab = 'summary') {
+      if (window.JonathanModules?.word?.stopVoice) {
+        window.JonathanModules.word.stopVoice();
+      }
+      if (window.JonathanModules?.companion?.openSubTab) {
+        window.JonathanModules.companion.openSubTab(subTab);
+      }
+      appState.activeTab = 'more';
+      appState.moreSubView = 'hub';
+      persistNavState();
+      render();
+    }
+
     function getModuleContext() {
       return {
         db,
@@ -1235,6 +1256,7 @@
         openPrayerList,
         openSystemSettings,
         openAlarmsTab,
+        openCompanionHub,
         slots: todayState.slots
       };
     }
@@ -1246,8 +1268,9 @@
         endTime: '',
         repeatDays: [...WEEKDAYS],
         notes: '',
-        flags: { alarm: false, diary: false, timer: false },
-        alarmConfig: { challenge: 'math', difficulty: 'medium', ringtoneMediaId: '' }
+        flags: { alarm: false, diary: false, timer: false, fullScreenReminder: true },
+        alarmConfig: { challenge: 'math', difficulty: 'medium', ringtoneMediaId: '' },
+        reminderConfig: { soundType: 'ringtone', ringtoneMediaId: '' }
       };
     }
 
@@ -1261,6 +1284,10 @@
       if (g('#flag-alarm')) todayState.formDraft.flags.alarm = g('#flag-alarm').checked;
       if (g('#flag-diary')) todayState.formDraft.flags.diary = g('#flag-diary').checked;
       if (g('#flag-timer')) todayState.formDraft.flags.timer = g('#flag-timer').checked;
+      if (g('#flag-fullscreen-reminder')) todayState.formDraft.flags.fullScreenReminder = g('#flag-fullscreen-reminder').checked;
+      if (!todayState.formDraft.reminderConfig) todayState.formDraft.reminderConfig = { soundType: 'ringtone', ringtoneMediaId: '' };
+      if (g('#slot-reminder-sound')) todayState.formDraft.reminderConfig.soundType = g('#slot-reminder-sound').value;
+      if (g('#slot-reminder-ringtone')) todayState.formDraft.reminderConfig.ringtoneMediaId = g('#slot-reminder-ringtone').value;
       if (g('#alarm-challenge')) todayState.formDraft.alarmConfig.challenge = g('#alarm-challenge').value;
       if (g('#alarm-difficulty')) todayState.formDraft.alarmConfig.difficulty = g('#alarm-difficulty').value;
       if (g('#alarm-ringtone')) todayState.formDraft.alarmConfig.ringtoneMediaId = g('#alarm-ringtone').value;
@@ -1268,6 +1295,7 @@
 
     function renderBadges(slot) {
       const badges = [];
+      if (slot.flags?.fullScreenReminder) badges.push('<span class="chip chip-alarm">📣 Full-Screen Ring</span>');
       if (slot.flags?.alarm) badges.push('<span class="chip chip-alarm">⏰ Alarm</span>');
       if (slot.flags?.diary) badges.push('<span class="chip chip-diary">📖 Diary</span>');
       if (slot.flags?.timer) badges.push('<span class="chip chip-timer">⏱️ Timer</span>');
@@ -1455,8 +1483,43 @@
           <div class="form-group">
             <label class="form-label">Attach Features to This Slot</label>
             <div class="toggle-list">
+              <label class="toggle-item">
+                <div>
+                  <div class="toggle-title">📣 Full-Screen Ringing Reminder</div>
+                  <div class="toggle-desc">Wake screen with looping ringtone + notification when this slot starts</div>
+                </div>
+                <input id="flag-fullscreen-reminder" type="checkbox" ${draft.flags?.fullScreenReminder ? 'checked' : ''} />
+              </label>
+
+              ${
+                draft.flags?.fullScreenReminder
+                  ? `<div class="sub-panel">
+                       <div class="time-grid" style="margin-bottom:0;">
+                         <div>
+                           <label class="form-label" for="slot-reminder-sound">🔔 Reminder Sound</label>
+                           <select id="slot-reminder-sound" class="form-select">
+                             <option value="ringtone" ${(draft.reminderConfig?.soundType || 'ringtone') === 'ringtone' ? 'selected' : ''}>Phone Ringtone</option>
+                             <option value="alarm" ${draft.reminderConfig?.soundType === 'alarm' ? 'selected' : ''}>Loud Alarm Tone</option>
+                             <option value="notification" ${draft.reminderConfig?.soundType === 'notification' ? 'selected' : ''}>Notification Chime</option>
+                             <option value="silent" ${draft.reminderConfig?.soundType === 'silent' ? 'selected' : ''}>Vibrate Only</option>
+                           </select>
+                         </div>
+                         <div>
+                           <label class="form-label" for="slot-reminder-ringtone">🎵 In-App Audio</label>
+                           <select id="slot-reminder-ringtone" class="form-select">
+                             <option value="" ${!draft.reminderConfig?.ringtoneMediaId ? 'selected' : ''}>Default Tone</option>
+                             ${(window.JonathanModules?.tools?.getAvailableRingtones ? window.JonathanModules.tools.getAvailableRingtones() : [])
+                               .map((s) => `<option value="${escapeHtml(s.id)}" ${draft.reminderConfig?.ringtoneMediaId === s.id ? 'selected' : ''}>🎵 ${escapeHtml(s.title)}</option>`)
+                               .join('')}
+                           </select>
+                         </div>
+                       </div>
+                     </div>`
+                  : ''
+              }
+
               <div class="sub-panel" style="font-size:0.8rem;color:var(--text-muted);display:flex;align-items:center;justify-content:space-between;gap:8px;">
-                <span>🔔 Jonathan notifies you automatically when this slot starts. Need a ringing wake-up alarm?</span>
+                <span>🔔 Need a Math/Verse/Shake wake-up alarm?</span>
                 <button type="button" id="btn-jump-standalone-alarms" class="preset-btn" style="white-space:nowrap;">⏰ Open Alarms</button>
               </div>
 
@@ -1554,6 +1617,22 @@
         ${timerSectionHtml}
 
         ${
+          slot.flags?.fullScreenReminder
+            ? `<section class="detail-module">
+                <div class="card-title" style="margin-bottom:6px;">📣 Full-Screen Slot Reminder</div>
+                <p class="muted">
+                  Rings full-screen with notification at <strong>${formatTime12h(slot.startTime)}</strong> •
+                  Sound: <strong style="text-transform:capitalize;">${escapeHtml(slot.reminderConfig?.soundType || 'ringtone')}</strong>
+                </p>
+                <div class="btn-row">
+                  <button type="button" id="btn-slot-preview-fs" class="btn btn-primary">📣 Preview Full-Screen</button>
+                  <button type="button" id="btn-slot-test-fs-10s" class="btn btn-soft">⚡ Test Real Ring (10s)</button>
+                </div>
+              </section>`
+            : ''
+        }
+
+        ${
           slot.flags?.alarm
             ? `<section class="detail-module">
                 <div class="card-title" style="margin-bottom:6px;">⏰ Alarm Challenge</div>
@@ -1596,11 +1675,19 @@
 
     function renderMoreTab(ctx) {
       const subNav = `
-        <div class="sub-tabs-bar">
-          <button type="button" class="sub-tab-btn ${appState.moreSubView === 'history' ? 'active' : ''}" data-more-sub="history">${uiText('more_sub_history', '⏱️ Timer History')}</button>
-          <button type="button" class="sub-tab-btn ${appState.moreSubView === 'system' ? 'active' : ''}" data-more-sub="system">${uiText('more_sub_system', '⚙️ System & Backup')}</button>
+        <div class="sub-tabs-bar cols-3">
+          <button type="button" class="sub-tab-btn ${appState.moreSubView === 'hub' ? 'active' : ''}" data-more-sub="hub">🌟 Companion</button>
+          <button type="button" class="sub-tab-btn ${appState.moreSubView === 'history' ? 'active' : ''}" data-more-sub="history">⏱️ Timers</button>
+          <button type="button" class="sub-tab-btn ${appState.moreSubView === 'system' ? 'active' : ''}" data-more-sub="system">⚙️ System</button>
         </div>
       `;
+
+      if (appState.moreSubView === 'hub') {
+        const body = window.JonathanModules?.companion
+          ? window.JonathanModules.companion.renderHub(ctx)
+          : `<section class="card"><p class="muted">Make sure <code>companion.js</code> is saved next to <code>index.html</code>.</p></section>`;
+        return subNav + body;
+      }
 
       if (appState.moreSubView === 'history') {
         const body = window.JonathanModules?.timer
@@ -1633,7 +1720,7 @@
       const neuralCardHtml = `
         <section class="card">
           <div class="card-header">
-            <h2 class="card-title">🧠 Smart Brain &amp; Neural Search (v3.3)</h2>
+            <h2 class="card-title">🧠 Smart Brain &amp; Neural Search (v3.4)</h2>
             <span class="badge-ok">${nStat.ready ? 'Neural Ready' : nStat.state === 'loading' ? `${nStat.progress}%` : 'Lexical Ready'}</span>
           </div>
           <p class="muted" style="font-size:0.84rem;margin-bottom:10px;">
@@ -1890,6 +1977,14 @@
         });
       });
 
+      const fsRemChk = container.querySelector('#flag-fullscreen-reminder');
+      if (fsRemChk) {
+        fsRemChk.addEventListener('change', () => {
+          syncDraftFromDom(container);
+          render();
+        });
+      }
+
       const jumpAlarmsBtn = container.querySelector('#btn-jump-standalone-alarms');
       if (jumpAlarmsBtn) {
         jumpAlarmsBtn.addEventListener('click', () => {
@@ -1948,12 +2043,17 @@
             flags: {
               alarm: Boolean(slot.flags?.alarm),
               diary: Boolean(slot.flags?.diary),
-              timer: Boolean(slot.flags?.timer)
+              timer: Boolean(slot.flags?.timer),
+              fullScreenReminder: Boolean(slot.flags?.fullScreenReminder)
             },
             alarmConfig: {
               challenge: slot.alarmConfig?.challenge || 'math',
               difficulty: slot.alarmConfig?.difficulty || 'medium',
               ringtoneMediaId: slot.alarmConfig?.ringtoneMediaId || ''
+            },
+            reminderConfig: {
+              soundType: slot.reminderConfig?.soundType || 'ringtone',
+              ringtoneMediaId: slot.reminderConfig?.ringtoneMediaId || ''
             }
           };
           todayState.mode = 'form';
@@ -2007,6 +2107,32 @@
       if (openDiaryBtn) {
         openDiaryBtn.addEventListener('click', () => switchTab('diary'));
       }
+
+      container.querySelector('#btn-slot-preview-fs')?.addEventListener('click', () => {
+        const slot = todayState.slots.find((s) => s.id === todayState.activeSlotId);
+        if (slot && window.JonathanModules?.tools?.launchSlotReminderOverlay) {
+          window.JonathanModules.tools.launchSlotReminderOverlay(
+            {
+              id: slot.id,
+              slotName: slot.name,
+              slotNotes: slot.notes || '',
+              slotTime: formatTime12h(slot.startTime),
+              soundType: slot.reminderConfig?.soundType || 'ringtone',
+              ringtoneMediaId: slot.reminderConfig?.ringtoneMediaId || '',
+              isNativeRinging: false,
+              isTest: true
+            },
+            getModuleContext()
+          );
+        }
+      });
+
+      container.querySelector('#btn-slot-test-fs-10s')?.addEventListener('click', () => {
+        const slot = todayState.slots.find((s) => s.id === todayState.activeSlotId);
+        if (slot && window.JonathanModules?.alarms?.scheduleTestSlotReminderIn10Seconds) {
+          window.JonathanModules.alarms.scheduleTestSlotReminderIn10Seconds(slot, getModuleContext());
+        }
+      });
 
       const testAlarmBtn = container.querySelector('#btn-slot-test-alarm');
       if (testAlarmBtn) {
@@ -2171,7 +2297,9 @@
             render();
           });
         });
-        if (appState.moreSubView === 'history' && window.JonathanModules?.timer) {
+        if (appState.moreSubView === 'hub' && window.JonathanModules?.companion) {
+          window.JonathanModules.companion.bindHub(mainEl, ctx);
+        } else if (appState.moreSubView === 'history' && window.JonathanModules?.timer) {
           window.JonathanModules.timer.bindHistory(mainEl, ctx);
         } else if (appState.moreSubView === 'system') {
           if (window.JonathanModules?.voice) {
@@ -2231,9 +2359,9 @@
       })(),
       speechSeq: 0,
       messages: [
-        { role: 'bot', text: 'Hi! I am Jonathan v3.3. Tap 🎙️ to talk naturally (with Auto-Listen), or try “wake me at 6”, “I feel worried”, or “tell me a joke”.' }
+        { role: 'bot', text: 'Hi! I am Jonathan v3.4 (100% offline). Try “Daily summary”, “Show my goals”, “Remember that...”, “Save note: ...”, “Give me a verse”, or “Wake me at 6”.' }
       ],
-      quickReplies: ['What can you do?', 'Give me a verse', 'Tell me a story', 'Tell me a joke']
+      quickReplies: ['Daily summary', 'Show my goals', 'Give me a verse', 'Tell me a joke']
     };
 
     function renderFloatingOrb() {
@@ -2624,7 +2752,7 @@
       });
     }
 
-    // Android Native App Mode (v3.3)
+    // Android Native App Mode (v3.4)
 
     // Save current tab/view before page unload or backgrounding
     window.addEventListener('pagehide', persistNavState);
