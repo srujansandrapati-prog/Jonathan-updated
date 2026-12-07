@@ -1,5 +1,5 @@
 /* ============================================================
-   JONATHAN — ON-DEVICE NEURAL SEMANTIC BRAIN (Web Worker) v3.0
+   JONATHAN — ON-DEVICE NEURAL SEMANTIC BRAIN (Web Worker) v3.5
    Transformers.js + Xenova/all-MiniLM-L6-v2 (q8, ~23 MB, cached)
    100% client-side, free, offline after the first download.
    ============================================================ */
@@ -20,24 +20,59 @@ let intentRows = new Map();
 const indexes = new Map();
 const queryCache = new Map();
 
-/* ---------- tiny IndexedDB cache for embeddings ---------- */
-const DB_NAME = 'jonathan-neural', STORE = 'vec';
-const openDB = () => new Promise((res, rej) => {
-  const r = indexedDB.open(DB_NAME, 1);
-  r.onupgradeneeded = () => r.result.createObjectStore(STORE);
-  r.onsuccess = () => res(r.result);
-  r.onerror = () => rej(r.error);
-});
+/* ---------- single-connection IndexedDB cache for embeddings ---------- */
+const DB_NAME = 'jonathan-neural';
+const STORE = 'vec';
+let dbPromise = null;
+
+function openDB() {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((res, rej) => {
+    const r = indexedDB.open(DB_NAME, 1);
+    r.onupgradeneeded = () => {
+      if (!r.result.objectStoreNames.contains(STORE)) {
+        r.result.createObjectStore(STORE);
+      }
+    };
+    r.onsuccess = () => {
+      const db = r.result;
+      db.onversionchange = () => {
+        try { db.close(); } catch (_) {}
+        dbPromise = null;
+      };
+      res(db);
+    };
+    r.onerror = () => {
+      dbPromise = null;
+      rej(r.error);
+    };
+  });
+  return dbPromise;
+}
+
+async function closeDB() {
+  if (!dbPromise) return;
+  const p = dbPromise;
+  dbPromise = null;
+  try {
+    const db = await p;
+    db.close();
+  } catch (_) {}
+}
+
 async function cacheGet(key) {
   try {
     const db = await openDB();
     return await new Promise((res) => {
-      const q = db.transaction(STORE).objectStore(STORE).get(key);
+      const q = db.transaction(STORE, 'readonly').objectStore(STORE).get(key);
       q.onsuccess = () => res(q.result || null);
       q.onerror = () => res(null);
     });
-  } catch (_) { return null; }
+  } catch (_) {
+    return null;
+  }
 }
+
 async function cachePut(key, val) {
   try {
     const db = await openDB();
@@ -48,9 +83,13 @@ async function cachePut(key, val) {
     });
   } catch (_) {}
 }
+
 function hash(str) {
   let h = 0x811c9dc5;
-  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
   return h.toString(16);
 }
 
@@ -75,7 +114,8 @@ async function embedMany(texts, onBatch) {
 async function embedQuery(text) {
   if (queryCache.has(text)) {
     const v = queryCache.get(text);
-    queryCache.delete(text); queryCache.set(text, v);
+    queryCache.delete(text);
+    queryCache.set(text, v);
     return v;
   }
   const v = await embedMany([text]);
@@ -110,7 +150,12 @@ async function initModel(prototypes) {
             let sum = 0;
             fileProgress.forEach((v) => { sum += v; });
             const avg = Math.min(90, Math.max(5, Math.round(sum / fileProgress.size)));
-            self.postMessage({ type: 'progress', progress: avg, file: info.file });
+            self.postMessage({
+              type: 'progress',
+              progress: avg,
+              file: info.file,
+              message: `Downloading MiniLM (${avg}%)...`
+            });
           } else if (info.status === 'done' && info.file) {
             fileProgress.set(info.file, 100);
           }
@@ -118,13 +163,15 @@ async function initModel(prototypes) {
       });
     }
 
-    self.postMessage({ type: 'progress', progress: 92, file: 'Indexing intents...' });
+    self.postMessage({ type: 'progress', progress: 92, file: 'Indexing intents...', message: 'Indexing intents...' });
 
     const list = (Array.isArray(prototypes) ? prototypes : []).filter((p) => p && p.intent && p.text);
     protoIntents = list.map((p) => p.intent);
     protoMat = list.length
-      ? await embedCached('proto', list.map((p) => p.text), (done, total) =>
-          self.postMessage({ type: 'progress', progress: 92 + Math.round((done / total) * 7), file: 'Indexing intents...' }))
+      ? await embedCached('proto', list.map((p) => p.text), (done, total) => {
+          const pct = 92 + Math.round((done / total) * 7);
+          self.postMessage({ type: 'progress', progress: pct, file: 'Indexing intents...', message: `Indexing intents (${pct}%)...` });
+        })
       : new Float32Array(0);
     intentRows = new Map();
     protoIntents.forEach((intent, row) => {
@@ -154,12 +201,18 @@ async function classify(requestId, candidates, topK = 8) {
       if (!text) continue;
       const v = await embedQuery(text);
       intentRows.forEach((rows, intent) => {
-        let top1 = -1, top2 = -1;
+        let top1 = -Infinity;
+        let top2 = -Infinity;
         for (const r of rows) {
           const s = dot(protoMat, r * DIM, v);
-          if (s > top1) { top2 = top1; top1 = s; } else if (s > top2) top2 = s;
+          if (s > top1) {
+            top2 = top1;
+            top1 = s;
+          } else if (s > top2) {
+            top2 = s;
+          }
         }
-        if (top2 < 0) top2 = top1;
+        if (top2 === -Infinity) top2 = top1;
         const combined = top1 * 0.8 + top2 * 0.2;
         const cur = best.get(intent);
         if (!cur || combined > cur.score) best.set(intent, { score: combined, text });
@@ -171,7 +224,8 @@ async function classify(requestId, candidates, topK = 8) {
       .slice(0, topK);
     const top = ranked[0] || null;
     self.postMessage({
-      type: 'result', requestId,
+      type: 'result',
+      requestId,
       intent: top ? top.intent : null,
       score: top ? top.score : 0,
       matchedText: top ? top.matchedText : '',
@@ -179,49 +233,83 @@ async function classify(requestId, candidates, topK = 8) {
       ranked,
     });
   } catch (err) {
-    self.postMessage({ type: 'result', requestId, intent: null, score: 0, ranked: [], margin: 0, error: String((err && err.message) || 'Classification error') });
+    self.postMessage({
+      type: 'result',
+      requestId,
+      intent: null,
+      score: 0,
+      ranked: [],
+      margin: 0,
+      error: String((err && err.message) || 'Classification error')
+    });
   }
 }
 
-/* ---------- semantic search over your own verses / stories ---------- */
+/* ---------- semantic search over your own verses / stories / diary / vault ---------- */
 async function buildIndex(name, docs) {
   try {
     if (!extractor) throw new Error('Neural engine is not ready yet');
+    const idxName = String(name || 'default');
     const list = (Array.isArray(docs) ? docs : []).filter((d) => d && d.id != null && d.text);
-    const mat = list.length ? await embedCached('idx:' + name, list.map((d) => d.text)) : new Float32Array(0);
-    indexes.set(name, { ids: list.map((d) => d.id), mat });
-    self.postMessage({ type: 'indexed', name, count: list.length });
+    const mat = list.length ? await embedCached('idx:' + idxName, list.map((d) => d.text)) : new Float32Array(0);
+    indexes.set(idxName, { ids: list.map((d) => d.id), mat });
+    self.postMessage({ type: 'indexed', name: idxName, count: list.length });
   } catch (err) {
     self.postMessage({ type: 'error', message: String((err && err.message) || 'Could not build index') });
   }
 }
 
 async function search(requestId, name, query, topK = 3) {
+  const idxName = String(name || 'default');
   try {
-    const idx = indexes.get(name);
+    const idx = indexes.get(idxName);
     const text = String(query || '').trim();
     if (!extractor || !idx || !idx.ids.length || !text) {
-      self.postMessage({ type: 'searchResult', requestId, name, results: [] });
+      self.postMessage({ type: 'searchResult', requestId, name: idxName, results: [] });
       return;
     }
     const v = await embedQuery(text);
     const scored = idx.ids.map((id, i) => ({ id, score: Number(dot(idx.mat, i * DIM, v).toFixed(4)) }));
     scored.sort((a, b) => b.score - a.score);
-    self.postMessage({ type: 'searchResult', requestId, name, results: scored.slice(0, topK) });
+    self.postMessage({ type: 'searchResult', requestId, name: idxName, results: scored.slice(0, topK) });
   } catch (err) {
-    self.postMessage({ type: 'searchResult', requestId, name, results: [], error: String((err && err.message) || 'Search error') });
+    self.postMessage({
+      type: 'searchResult',
+      requestId,
+      name: idxName,
+      results: [],
+      error: String((err && err.message) || 'Search error')
+    });
   }
 }
 
 /* ---------- cache clearing ---------- */
 async function clearModelCaches() {
   try {
-    extractor = null; protoMat = null; protoIntents = []; intentRows = new Map();
-    indexes.clear(); queryCache.clear(); isReady = false;
+    extractor = null;
+    protoMat = null;
+    protoIntents = [];
+    intentRows = new Map();
+    indexes.clear();
+    queryCache.clear();
+    isReady = false;
+
     if (typeof caches !== 'undefined') {
-      for (const k of await caches.keys()) if (/transformers|huggingface|onnx/i.test(k)) await caches.delete(k);
+      for (const k of await caches.keys()) {
+        if (/transformers|huggingface|onnx/i.test(k)) await caches.delete(k);
+      }
     }
-    try { indexedDB.deleteDatabase(DB_NAME); } catch (_) {}
+
+    await closeDB();
+    await new Promise((resolve) => {
+      try {
+        const req = indexedDB.deleteDatabase(DB_NAME);
+        req.onsuccess = req.onerror = req.onblocked = () => resolve();
+      } catch (_) {
+        resolve();
+      }
+    });
+
     self.postMessage({ type: 'cleared' });
   } catch (err) {
     self.postMessage({ type: 'error', message: String((err && err.message) || 'Could not clear cache') });
