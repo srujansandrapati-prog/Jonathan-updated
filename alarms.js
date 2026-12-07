@@ -1,5 +1,5 @@
 /* ============================================================
-   JONATHAN — v3.3 TRUE-RINGING ANDROID ALARMCLOCK, SNOOZE & 7-DAY ROTATING CARE
+   JONATHAN — v3.4 TRUE-RINGING ALARMS, FULL-SCREEN SLOT REMINDERS & 7-DAY ROTATING CARE
    DAILY COMPANION CARE NOTIFICATIONS (60 EN + 60 తెలుగు PHRASES)
    - Standalone Alarms (independent of daily schedule slots)
    - Exact-time Alarm Challenge auto-trigger
@@ -16,6 +16,7 @@
   const FIRED_LOG_KEY = 'jonathan_fired_events_v1';
   const PHRASE_QUEUE_KEY = 'jonathan_care_queue_v1';
   const NATIVE_REQCODES_KEY = 'jonathan_native_alarm_reqcodes_v1';
+  const NATIVE_SLOT_REQCODES_KEY = 'jonathan_native_slot_reqcodes_v1';
 
   const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
@@ -433,6 +434,8 @@
      ============================================================ */
   const DEFAULT_NOTIF_PREFS = {
     slotRemindersEnabled: true,
+    slotFullScreenDefault: false,
+    slotDefaultSoundType: 'ringtone',
     careEnabled: true,
     careSlots: {
       morning: { enabled: true, time: '08:00' },
@@ -463,6 +466,8 @@
       const cs = parsed.careSlots || {};
       return {
         slotRemindersEnabled: parsed.slotRemindersEnabled !== false,
+        slotFullScreenDefault: Boolean(parsed.slotFullScreenDefault),
+        slotDefaultSoundType: parsed.slotDefaultSoundType || 'ringtone',
         careEnabled: parsed.careEnabled !== false,
         careSlots: {
           morning: { enabled: cs.morning?.enabled !== false, time: cs.morning?.time || '08:00' },
@@ -801,9 +806,9 @@
     return window.Capacitor?.Plugins?.JonathanAlarm || null;
   }
 
-  function readSavedReqCodes() {
+  function readSavedReqCodes(key = NATIVE_REQCODES_KEY) {
     try {
-      const raw = localStorage.getItem(NATIVE_REQCODES_KEY);
+      const raw = localStorage.getItem(key);
       const parsed = raw ? JSON.parse(raw) : [];
       return Array.isArray(parsed) ? parsed : [];
     } catch (_) {
@@ -811,23 +816,36 @@
     }
   }
 
-  function writeSavedReqCodes(codes) {
-    try { localStorage.setItem(NATIVE_REQCODES_KEY, JSON.stringify(codes)); } catch (_) {}
+  function writeSavedReqCodes(codes, key = NATIVE_REQCODES_KEY) {
+    try { localStorage.setItem(key, JSON.stringify(codes)); } catch (_) {}
   }
 
-  function computeNextTriggerMs(alarm, now = new Date()) {
-    if (!alarm?.time || !alarm.time.includes(':')) return null;
-    const [h, m] = alarm.time.split(':').map(Number);
-    const isOneTime = !Array.isArray(alarm.repeatDays) || alarm.repeatDays.length === 0;
+  function computeNextTriggerMs(item, now = new Date()) {
+    const timeStr = item?.time || item?.startTime || '';
+    if (!timeStr || !timeStr.includes(':')) return null;
+    const [h, m] = timeStr.split(':').map(Number);
+    const isOneTime = !Array.isArray(item.repeatDays) || item.repeatDays.length === 0;
     for (let dayOffset = 0; dayOffset <= 7; dayOffset++) {
       const cand = new Date(now.getFullYear(), now.getMonth(), now.getDate() + dayOffset, h, m, 0, 0);
       if (cand.getTime() <= now.getTime() + 2000) continue;
       const dayKey = WEEKDAYS[cand.getDay()];
-      if (isOneTime || alarm.repeatDays.includes(dayKey)) {
+      if (isOneTime || item.repeatDays.includes(dayKey)) {
         return cand.getTime();
       }
     }
     return null;
+  }
+
+  function isSlotFullScreenEnabled(slot) {
+    if (!slot) return false;
+    if (slot.flags && typeof slot.flags.fullScreenReminder === 'boolean') {
+      return slot.flags.fullScreenReminder;
+    }
+    return Boolean(state.notifPrefs.slotFullScreenDefault);
+  }
+
+  function getSlotReminderSoundType(slot) {
+    return slot?.reminderConfig?.soundType || state.notifPrefs.slotDefaultSoundType || 'ringtone';
   }
 
   let nativeAlarmListenersWired = false;
@@ -850,11 +868,13 @@
         await nativeAlarm.scheduleAlarm({
           requestCode: 2999,
           triggerAtMs,
+          mode: 'alarm',
           id: alarmConfig?.id || 'snooze',
           label: `${alarmConfig?.slotName || alarmConfig?.label || 'Alarm'} (Snoozed)`,
           challenge: alarmConfig?.challenge || 'math',
           difficulty: alarmConfig?.difficulty || 'medium',
-          ringtoneMediaId: alarmConfig?.ringtoneMediaId || ''
+          ringtoneMediaId: alarmConfig?.ringtoneMediaId || '',
+          soundType: 'alarm'
         });
       } catch (_) {}
     } else {
@@ -867,21 +887,52 @@
     if (ctx?.showToast) ctx.showToast(`😴 Snoozed for ${mins} minutes`);
   }
 
+  async function snoozeSlotReminder(slotConfig, minutes = 5, ctx = latestCtx) {
+    const mins = Math.max(1, Number(minutes) || 5);
+    await stopNativeRinging();
+    const triggerAtMs = Date.now() + mins * 60000;
+    const nativeAlarm = getNativeAlarmPlugin();
+    if (nativeAlarm?.scheduleAlarm) {
+      try {
+        await nativeAlarm.scheduleAlarm({
+          requestCode: 3999,
+          triggerAtMs,
+          mode: 'slot_reminder',
+          id: slotConfig?.id || 'slot_snooze',
+          label: `${slotConfig?.slotName || slotConfig?.label || 'Routine Slot'} (Snoozed)`,
+          slotNotes: slotConfig?.slotNotes || '',
+          slotTime: slotConfig?.slotTime || '',
+          ringtoneMediaId: slotConfig?.ringtoneMediaId || '',
+          soundType: slotConfig?.soundType || 'ringtone'
+        });
+      } catch (_) {}
+    } else {
+      setTimeout(() => {
+        if (window.JonathanModules?.tools?.launchSlotReminderOverlay && latestCtx) {
+          window.JonathanModules.tools.launchSlotReminderOverlay({ ...slotConfig, isNativeRinging: false }, latestCtx);
+        }
+      }, mins * 60000);
+    }
+    if (ctx?.showToast) ctx.showToast(`😴 Slot reminder snoozed for ${mins} minutes`);
+  }
+
   async function scheduleTestRingIn10Seconds(ctx = latestCtx) {
     const nativeAlarm = getNativeAlarmPlugin();
     if (!nativeAlarm?.scheduleAlarm) {
-      if (ctx?.showToast) ctx.showToast('Native alarm plugin only runs inside the installed Android v3.3 APK.');
+      if (ctx?.showToast) ctx.showToast('Native alarm plugin only runs inside the installed Android APK.');
       return;
     }
     try {
       await nativeAlarm.scheduleAlarm({
         requestCode: 2998,
         triggerAtMs: Date.now() + 10000,
+        mode: 'alarm',
         id: 'test_10s',
         label: '10s Wake-Up Test',
         challenge: 'math',
         difficulty: 'easy',
-        ringtoneMediaId: ''
+        ringtoneMediaId: '',
+        soundType: 'alarm'
       });
       if (ctx?.showToast) ctx.showToast('⏰ Alarm set for 10 seconds! Lock your screen to test real wake-up.');
     } catch (e) {
@@ -889,8 +940,75 @@
     }
   }
 
+  async function scheduleTestSlotReminderIn10Seconds(slot = null, ctx = latestCtx) {
+    const nativeAlarm = getNativeAlarmPlugin();
+    const label = slot?.name || 'Study & Prayer Slot';
+    const notes = slot?.notes || 'Time to start your scheduled routine slot with focus!';
+    const slotTime = slot?.startTime ? formatTime12h(slot.startTime) : formatTime12h(toHHMM(new Date()));
+    const soundType = slot ? getSlotReminderSoundType(slot) : (state.notifPrefs.slotDefaultSoundType || 'ringtone');
+    const ringtoneMediaId = slot?.reminderConfig?.ringtoneMediaId || '';
+
+    if (!nativeAlarm?.scheduleAlarm) {
+      if (window.JonathanModules?.tools?.launchSlotReminderOverlay && ctx) {
+        window.JonathanModules.tools.launchSlotReminderOverlay(
+          {
+            id: slot?.id || 'test_slot_10s',
+            slotName: label,
+            slotNotes: notes,
+            slotTime,
+            soundType,
+            ringtoneMediaId,
+            isNativeRinging: false,
+            isTest: true
+          },
+          ctx
+        );
+      }
+      return;
+    }
+
+    try {
+      await nativeAlarm.scheduleAlarm({
+        requestCode: 3998,
+        triggerAtMs: Date.now() + 10000,
+        mode: 'slot_reminder',
+        id: slot?.id || 'test_slot_10s',
+        label,
+        slotNotes: notes,
+        slotTime,
+        ringtoneMediaId,
+        soundType
+      });
+      if (ctx?.showToast) ctx.showToast('📣 Full-screen slot reminder set for 10 seconds! Lock screen or wait to test.');
+    } catch (e) {
+      if (ctx?.showToast) ctx.showToast('Could not schedule slot test: ' + String(e?.message || e));
+    }
+  }
+
   function handleIncomingNativeAlarm(alarmObj) {
     if (!alarmObj || !latestCtx) return;
+
+    if (alarmObj.mode === 'slot_reminder') {
+      if (window.JonathanModules?.tools?.launchSlotReminderOverlay) {
+        window.JonathanModules.tools.launchSlotReminderOverlay(
+          {
+            id: alarmObj.id || 'slot',
+            slotName: alarmObj.label || 'Routine Slot',
+            slotNotes: alarmObj.slotNotes || '',
+            slotTime: alarmObj.slotTime || '',
+            ringtoneMediaId: alarmObj.ringtoneMediaId || '',
+            soundType: alarmObj.soundType || 'ringtone',
+            isNativeRinging: true,
+            isTest: alarmObj.id === 'test_slot_10s'
+          },
+          latestCtx
+        );
+      }
+      // Reschedule next repeating occurrence for this slot
+      setTimeout(() => syncNativeSchedules(latestCtx), 2500);
+      return;
+    }
+
     if (window.JonathanModules?.tools?.launchAlarmChallenge) {
       window.JonathanModules.tools.launchAlarmChallenge(
         {
@@ -905,7 +1023,6 @@
         latestCtx
       );
     }
-    // Disable one-time alarm if it matches, and refresh next occurrence for repeating alarms
     const matched = state.alarms.find((x) => x.id === alarmObj.id);
     if (matched && (!Array.isArray(matched.repeatDays) || matched.repeatDays.length === 0)) {
       matched.enabled = false;
@@ -965,12 +1082,12 @@
 
   async function syncNativeSchedules(ctx) {
     const now = new Date();
-
-    // 1) TRUE-RINGING STANDALONE ALARMS via Android AlarmManager.setAlarmClock
     const nativeAlarm = getNativeAlarmPlugin();
+
+    // 1) TRUE-RINGING STANDALONE ALARMS (reqCodes 2001..2099)
     if (nativeAlarm?.scheduleAlarm && nativeAlarm?.cancelAlarm) {
       try {
-        const prevCodes = readSavedReqCodes();
+        const prevCodes = readSavedReqCodes(NATIVE_REQCODES_KEY);
         for (const rc of prevCodes) {
           try { await nativeAlarm.cancelAlarm({ requestCode: rc }); } catch (_) {}
         }
@@ -983,20 +1100,53 @@
           await nativeAlarm.scheduleAlarm({
             requestCode: reqCode,
             triggerAtMs,
+            mode: 'alarm',
             id: alarm.id,
             label: alarm.label || 'Morning Wake Up',
             challenge: alarm.challenge || 'math',
             difficulty: alarm.difficulty || 'medium',
-            ringtoneMediaId: alarm.ringtoneMediaId || ''
+            ringtoneMediaId: alarm.ringtoneMediaId || '',
+            soundType: 'alarm'
           });
           newCodes.push(reqCode);
           reqCode += 1;
         }
-        writeSavedReqCodes(newCodes);
+        writeSavedReqCodes(newCodes, NATIVE_REQCODES_KEY);
+      } catch (_) {}
+
+      // 2) FULL-SCREEN RINGING SLOT REMINDERS (reqCodes 3001..3099)
+      try {
+        const prevSlotCodes = readSavedReqCodes(NATIVE_SLOT_REQCODES_KEY);
+        for (const rc of prevSlotCodes) {
+          try { await nativeAlarm.cancelAlarm({ requestCode: rc }); } catch (_) {}
+        }
+        const newSlotCodes = [];
+        let slotReqCode = 3001;
+        if (state.notifPrefs.slotRemindersEnabled && Array.isArray(ctx?.slots)) {
+          for (const slot of ctx.slots) {
+            if (!slot.startTime || !isSlotFullScreenEnabled(slot)) continue;
+            const triggerAtMs = computeNextTriggerMs(slot, now);
+            if (!triggerAtMs) continue;
+            await nativeAlarm.scheduleAlarm({
+              requestCode: slotReqCode,
+              triggerAtMs,
+              mode: 'slot_reminder',
+              id: slot.id,
+              label: slot.name || 'Routine Slot',
+              slotNotes: slot.notes || '',
+              slotTime: formatTime12h(slot.startTime),
+              ringtoneMediaId: slot.reminderConfig?.ringtoneMediaId || '',
+              soundType: getSlotReminderSoundType(slot)
+            });
+            newSlotCodes.push(slotReqCode);
+            slotReqCode += 1;
+          }
+        }
+        writeSavedReqCodes(newSlotCodes, NATIVE_SLOT_REQCODES_KEY);
       } catch (_) {}
     }
 
-    // 2) SLOT REMINDERS & 7-DAY ROTATING CARE CHECK-INS via LocalNotifications
+    // 3) STANDARD SLOT NOTIFICATIONS & 7-DAY ROTATING CARE CHECK-INS via LocalNotifications
     if (!window.Capacitor?.Plugins?.LocalNotifications?.schedule) return;
     try {
       const LN = window.Capacitor.Plugins.LocalNotifications;
@@ -1007,11 +1157,12 @@
       const toSchedule = [];
       let nextId = 1001;
 
-      // Schedule Routine Slot Reminders
       if (state.notifPrefs.slotRemindersEnabled && Array.isArray(ctx?.slots)) {
         const isTe = window.JonathanLang?.isTeluguContent ? window.JonathanLang.isTeluguContent() : false;
         for (const slot of ctx.slots) {
           if (!slot.startTime) continue;
+          // Full-screen slots already post a rich notification via JonathanAlarmService
+          if (nativeAlarm && isSlotFullScreenEnabled(slot)) continue;
           const [h, m] = slot.startTime.split(':').map(Number);
           const days = Array.isArray(slot.repeatDays) && slot.repeatDays.length ? slot.repeatDays : WEEKDAYS;
           for (const dKey of days) {
@@ -1029,7 +1180,6 @@
         }
       }
 
-      // Schedule 7-Day Rotating Daily Care Check-Ins (fresh phrase every day!)
       if (state.notifPrefs.careEnabled) {
         for (let dayOffset = 0; dayOffset < 7; dayOffset++) {
           for (const pKey of ['morning', 'afternoon', 'evening', 'night']) {
@@ -1117,15 +1267,31 @@
         const body = isTe
           ? `ఇప్పుడు ${formatTime12h(slot.startTime)}. “${slot.name}” మొదలుపెట్టే సమయం అయింది!`
           : `It's ${formatTime12h(slot.startTime)} — time to start “${slot.name}”!`;
-        playGentleChime();
-        sendSystemNotification(title, body, `slot-${slot.id}`);
-        showInAppNotificationBanner({
-          title,
-          body,
-          speakText: body,
-          langCode: isTe ? 'te' : 'en',
-          ctx: latestCtx
-        });
+        if (!getNativeAlarmPlugin() && isSlotFullScreenEnabled(slot) && window.JonathanModules?.tools?.launchSlotReminderOverlay) {
+          sendSystemNotification(title, body, `slot-${slot.id}`);
+          window.JonathanModules.tools.launchSlotReminderOverlay(
+            {
+              id: slot.id,
+              slotName: slot.name,
+              slotNotes: slot.notes || '',
+              slotTime: formatTime12h(slot.startTime),
+              ringtoneMediaId: slot.reminderConfig?.ringtoneMediaId || '',
+              soundType: getSlotReminderSoundType(slot),
+              isNativeRinging: false
+            },
+            latestCtx
+          );
+        } else if (!getNativeAlarmPlugin() || !isSlotFullScreenEnabled(slot)) {
+          playGentleChime();
+          sendSystemNotification(title, body, `slot-${slot.id}`);
+          showInAppNotificationBanner({
+            title,
+            body,
+            speakText: body,
+            langCode: isTe ? 'te' : 'en',
+            ctx: latestCtx
+          });
+        }
       }
     }
 
@@ -1599,6 +1765,24 @@
 
           <label class="toggle-item">
             <div>
+              <div class="toggle-title">📣 Full-Screen Ringing for All Slots (Default)</div>
+              <div class="toggle-desc">Wake screen with looping ringtone + notification for routine slots (can also set per slot)</div>
+            </div>
+            <input type="checkbox" id="chk-slot-fullscreen-default" ${prefs.slotFullScreenDefault ? 'checked' : ''} />
+          </label>
+
+          <div class="care-slot-row">
+            <span class="care-slot-name">🔔 Default Slot Reminder Sound</span>
+            <select id="sel-slot-sound-default" class="care-time-input">
+              <option value="ringtone" ${prefs.slotDefaultSoundType === 'ringtone' ? 'selected' : ''}>Phone Ringtone</option>
+              <option value="alarm" ${prefs.slotDefaultSoundType === 'alarm' ? 'selected' : ''}>Alarm Tone</option>
+              <option value="notification" ${prefs.slotDefaultSoundType === 'notification' ? 'selected' : ''}>Notification Chime</option>
+              <option value="silent" ${prefs.slotDefaultSoundType === 'silent' ? 'selected' : ''}>Vibrate Only</option>
+            </select>
+          </div>
+
+          <label class="toggle-item">
+            <div>
               <div class="toggle-title">💛 Daily Care Check-Ins (${getActiveCarePool(window.JonathanLang?.isTeluguContent?.() ? 'te' : 'en').length} Phrases)</div>
               <div class="toggle-desc">“How are you? God loves you / God is with you / God sees you…”</div>
             </div>
@@ -1628,8 +1812,9 @@
         }
 
         <div class="btn-row" style="margin-top:12px;">
-          <button type="button" id="btn-save-notif-prefs" class="btn btn-primary" style="flex:1;">💾 Save Notification Times</button>
-          <button type="button" id="btn-test-care-notif" class="btn btn-soft">✨ Test Care Message</button>
+          <button type="button" id="btn-save-notif-prefs" class="btn btn-primary" style="flex:1;">💾 Save Notification Settings</button>
+          <button type="button" id="btn-test-care-notif" class="btn btn-soft">✨ Test Care</button>
+          <button type="button" id="btn-test-slot-fs-notif" class="btn btn-soft">📣 Test Slot Ring (10s)</button>
         </div>
       </section>
     `;
@@ -1644,9 +1829,25 @@
     }
 
     const slotChk = container.querySelector('#chk-slot-reminders');
+    const slotFsChk = container.querySelector('#chk-slot-fullscreen-default');
+    const slotSoundSel = container.querySelector('#sel-slot-sound-default');
     if (slotChk) {
       slotChk.addEventListener('change', () => {
         state.notifPrefs.slotRemindersEnabled = slotChk.checked;
+        writeNotifPrefs(state.notifPrefs);
+        syncNativeSchedules(ctx);
+      });
+    }
+    if (slotFsChk) {
+      slotFsChk.addEventListener('change', () => {
+        state.notifPrefs.slotFullScreenDefault = slotFsChk.checked;
+        writeNotifPrefs(state.notifPrefs);
+        syncNativeSchedules(ctx);
+      });
+    }
+    if (slotSoundSel) {
+      slotSoundSel.addEventListener('change', () => {
+        state.notifPrefs.slotDefaultSoundType = slotSoundSel.value || 'ringtone';
         writeNotifPrefs(state.notifPrefs);
         syncNativeSchedules(ctx);
       });
@@ -1666,6 +1867,8 @@
     if (saveBtn) {
       saveBtn.addEventListener('click', () => {
         if (slotChk) state.notifPrefs.slotRemindersEnabled = slotChk.checked;
+        if (slotFsChk) state.notifPrefs.slotFullScreenDefault = slotFsChk.checked;
+        if (slotSoundSel) state.notifPrefs.slotDefaultSoundType = slotSoundSel.value || 'ringtone';
         if (careChk) state.notifPrefs.careEnabled = careChk.checked;
         container.querySelectorAll('[data-care-enable]').forEach((inp) => {
           const k = inp.dataset.careEnable;
@@ -1698,6 +1901,11 @@
         });
       });
     }
+
+    container.querySelector('#btn-test-slot-fs-notif')?.addEventListener('click', () => {
+      const sampleSlot = Array.isArray(ctx?.slots) && ctx.slots.length ? ctx.slots[0] : null;
+      scheduleTestSlotReminderIn10Seconds(sampleSlot, ctx);
+    });
   }
 
   /* ============================================================
@@ -1724,6 +1932,8 @@
     bindNotificationSettingsCard,
     syncNativeSchedules,
     stopNativeRinging,
-    snoozeAlarm
+    snoozeAlarm,
+    snoozeSlotReminder,
+    scheduleTestSlotReminderIn10Seconds
   };
 })();
