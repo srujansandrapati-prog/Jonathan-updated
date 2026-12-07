@@ -1,14 +1,12 @@
 /* ============================================================
-   JONATHAN BRAIN v3.0 — natural-language understanding + dialogue
+   JONATHAN BRAIN v3.5 — natural-language understanding + dialogue
    Layer 1: lexical matcher (instant, typo-tolerant, works offline)
    Layer 2: neural MiniLM via ai-worker.js (understands paraphrases)
-   v3.0 Fixes:
-   - Full Telugu Unicode support (\p{L}\p{M} preserves Telugu matras)
-   - Fixed Telugu YES/NO matching (no ASCII \b after Telugu script)
-   - Bypasses English-only MiniLM penalty on Telugu-script input
-   - Added sat/sun abbreviations to DAY_RE & cleaner extractLabel()
-   - Preserves turn-1 date context during disambiguation (choose)
-   - Uses clock() consistently for date_today
+   v3.5 Fixes:
+   - Per-instance clock/formatters (no shared mutable global clock)
+   - Full Unicode/Telugu support in extractKeyword()
+   - Clean NeuralClient lifecycle (loading guard, safe clear + restart)
+   - Preserves Telugu vowel marks (\p{M}) & Telugu YES/NO matching
    ============================================================ */
 import { INTENTS, FRIENDLY_FALLBACKS } from './jonathan-intents.js';
 
@@ -224,7 +222,7 @@ function extractLabel(n) {
 
 function extractKeyword(n) {
   let t = stripSlotPhrases(n).replace(/\b(?:december|january|february|march|april|june|july|august|september|october|november)\b.*$/, '');
-  const m = t.match(/\b(?:about|for|containing|mention(?:ed|ing)?|word|regarding)\s+(?:the\s+)?(?:word\s+)?"?([a-z0-9' ]{2,30}?)"?(?:\s+(?:in|from|of)\s+(?:my\s+)?(?:diary|journal|entries))?\s*$/);
+  const m = t.match(/\b(?:about|for|containing|mention(?:ed|ing)?|word|regarding)\s+(?:the\s+)?(?:word\s+)?"?([\p{L}\p{M}\p{N}' ]{2,30}?)"?(?:\s+(?:in|from|of)\s+(?:my\s+)?(?:diary|journal|entries))?\s*$/u);
   const k = m && m[1].replace(/\b(?:my|diary|journal|entry|entries|the|a|an)\b/g, '').replace(/\s+/g, ' ').trim();
   return k && k.length >= 2 ? k : null;
 }
@@ -358,61 +356,124 @@ export class NeuralClient {
   constructor({ workerUrl, onStatus } = {}) {
     this.workerUrl = workerUrl || new URL('./ai-worker.js', import.meta.url);
     this.onStatus = onStatus || (() => {});
-    this.ready = false; this.worker = null; this.seq = 0; this.waiters = new Map();
+    this.ready = false;
+    this.loading = false;
+    this.worker = null;
+    this.seq = 0;
+    this.waiters = new Map();
   }
+
   start() {
-    if (this.worker) return;
-    this.worker = new Worker(this.workerUrl, { type: 'module' });
-    this.worker.onmessage = (e) => this._on(e.data || {});
-    this.worker.onerror = (e) => this.onStatus({ type: 'error', message: e.message });
+    if (this.ready || this.loading) return;
+    this.loading = true;
+    if (!this.worker) {
+      this.worker = new Worker(this.workerUrl, { type: 'module' });
+      this.worker.onmessage = (e) => this._on(e.data || {});
+      this.worker.onerror = (e) => {
+        this.loading = false;
+        this.ready = false;
+        this._flushWaiters(null);
+        this.onStatus({ type: 'error', message: e.message || 'Worker error' });
+      };
+    }
     this.worker.postMessage({ type: 'init', prototypes: buildPrototypes() });
   }
+
+  _flushWaiters(val) {
+    this.waiters.forEach((fn) => {
+      try { fn(val); } catch (_) {}
+    });
+    this.waiters.clear();
+  }
+
   _on(m) {
-    if (m.type === 'ready') this.ready = true;
-    if ((m.type === 'result' || m.type === 'searchResult') && this.waiters.has(m.requestId)) this.waiters.get(m.requestId)(m);
+    if (m.type === 'ready') {
+      this.loading = false;
+      this.ready = true;
+    } else if (m.type === 'error' || m.type === 'cleared') {
+      this.loading = false;
+      this.ready = false;
+    }
+    if ((m.type === 'result' || m.type === 'searchResult') && this.waiters.has(m.requestId)) {
+      const fn = this.waiters.get(m.requestId);
+      this.waiters.delete(m.requestId);
+      fn(m);
+    }
     this.onStatus(m);
   }
+
   _ask(msg, timeout) {
     return new Promise((resolve) => {
-      if (!this.worker) return resolve(null);
+      if (!this.worker || !this.ready) return resolve(null);
       const requestId = ++this.seq;
-      const timer = setTimeout(() => { this.waiters.delete(requestId); resolve(null); }, timeout);
-      this.waiters.set(requestId, (r) => { clearTimeout(timer); this.waiters.delete(requestId); resolve(r); });
+      const timer = setTimeout(() => {
+        this.waiters.delete(requestId);
+        resolve(null);
+      }, timeout);
+      this.waiters.set(requestId, (r) => {
+        clearTimeout(timer);
+        resolve(r);
+      });
       this.worker.postMessage({ ...msg, requestId });
     });
   }
-  classify(candidates, timeout = 6000) { return this._ask({ type: 'classify', candidates, topK: 8 }, timeout); }
-  /** Semantic search over your own verses/stories: index once, search by feeling. */
-  index(name, docs) { this.worker && this.worker.postMessage({ type: 'index', name, docs }); }
-  async search(name, query, topK = 3, timeout = 6000) { const r = await this._ask({ type: 'search', name, query, topK }, timeout); return (r && r.results) || []; }
-  clear() { this.worker && this.worker.postMessage({ type: 'clear' }); this.ready = false; }
+
+  classify(candidates, timeout = 6000) {
+    return this._ask({ type: 'classify', candidates, topK: 8 }, timeout);
+  }
+
+  /** Semantic search over verses/stories/diary/vault/memory: index once, search by feeling. */
+  index(name, docs) {
+    if (this.worker && this.ready) {
+      this.worker.postMessage({ type: 'index', name, docs });
+    }
+  }
+
+  async search(name, query, topK = 3, timeout = 6000) {
+    const r = await this._ask({ type: 'search', name, query, topK }, timeout);
+    return (r && r.results) || [];
+  }
+
+  clear() {
+    this.ready = false;
+    this.loading = false;
+    this._flushWaiters(null);
+    if (this.worker) {
+      this.worker.postMessage({ type: 'clear' });
+    } else {
+      this.onStatus({ type: 'cleared' });
+    }
+  }
 }
 
-/* ---------------- formatting helpers ---------------- */
-let clock = () => new Date();
-const f = {
-  now: () => clock(),
-  time: (t) => (t ? `${t.h % 12 || 12}:${String(t.m).padStart(2, '0')} ${t.h >= 12 ? 'PM' : 'AM'}` : ''),
-  days(rep) {
-    if (!rep) return '';
-    if (rep.length === 7) return 'every day';
-    if (rep.join() === '1,2,3,4,5') return 'on weekdays';
-    if (rep.join() === '0,6') return 'on weekends';
-    const names = rep.map((i) => DAYNAMES[i].slice(0, 3));
-    return 'every ' + (names.length > 1 ? names.slice(0, -1).join(', ') + ' and ' + names.slice(-1) : names[0]);
-  },
-  date(d) {
-    if (!d) return '';
-    const diff = Math.round((startOfDay(d) - startOfDay(clock())) / 864e5);
-    if (diff === 0) return 'today'; if (diff === 1) return 'tomorrow'; if (diff === -1) return 'yesterday';
-    return `${d.getDate()} ${MONTHNAMES[d.getMonth()]}`;
-  },
-  dateLong: (d) => `${DAYNAMES[d.getDay()]}, ${d.getDate()} ${MONTHNAMES[d.getMonth()]} ${d.getFullYear()}`,
-  when(s) { return s.repeat ? ' ' + f.days(s.repeat) : s.date && f.date(s.date) !== 'today' ? ' ' + f.date(s.date) : ''; },
-  verse: (r) => { const d = r && r.data; return d && d.text ? `\n\n“${d.text}”${d.ref ? ' — ' + d.ref : ''}` : ''; },
-  part() { const h = clock().getHours(); return h < 12 ? 'morning' : h < 17 ? 'afternoon' : h < 21 ? 'evening' : 'night'; },
-  nowHM() { const d = clock(); return { h: d.getHours(), m: d.getMinutes() }; },
-};
+/* ---------------- per-instance formatting helpers ---------------- */
+function makeFormatters(nowFn) {
+  return {
+    now: () => nowFn(),
+    time: (t) => (t ? `${t.h % 12 || 12}:${String(t.m).padStart(2, '0')} ${t.h >= 12 ? 'PM' : 'AM'}` : ''),
+    days(rep) {
+      if (!rep) return '';
+      if (rep.length === 7) return 'every day';
+      if (rep.join() === '1,2,3,4,5') return 'on weekdays';
+      if (rep.join() === '0,6') return 'on weekends';
+      const names = rep.map((i) => DAYNAMES[i].slice(0, 3));
+      return 'every ' + (names.length > 1 ? names.slice(0, -1).join(', ') + ' and ' + names.slice(-1) : names[0]);
+    },
+    date(d) {
+      if (!d) return '';
+      const diff = Math.round((startOfDay(d) - startOfDay(nowFn())) / 864e5);
+      if (diff === 0) return 'today';
+      if (diff === 1) return 'tomorrow';
+      if (diff === -1) return 'yesterday';
+      return `${d.getDate()} ${MONTHNAMES[d.getMonth()]}`;
+    },
+    dateLong: (d) => `${DAYNAMES[d.getDay()]}, ${d.getDate()} ${MONTHNAMES[d.getMonth()]} ${d.getFullYear()}`,
+    when(s) { return s.repeat ? ' ' + this.days(s.repeat) : s.date && this.date(s.date) !== 'today' ? ' ' + this.date(s.date) : ''; },
+    verse: (r) => { const d = r && r.data; return d && d.text ? `\n\n“${d.text}”${d.ref ? ' — ' + d.ref : ''}` : ''; },
+    part() { const h = nowFn().getHours(); return h < 12 ? 'morning' : h < 17 ? 'afternoon' : h < 21 ? 'evening' : 'night'; },
+    nowHM() { const d = nowFn(); return { h: d.getHours(), m: d.getMinutes() }; },
+  };
+}
 
 /* ---------------- dialogue ---------------- */
 // Separate Telugu match from ASCII \b so "అవును", "కాదు", "లేదు" match reliably!
@@ -430,7 +491,7 @@ export function createJonathan(opts = {}) {
   const actions = opts.actions || {};
   const neural = opts.neural || null;
   const nowFn = opts.now || (() => new Date());
-  clock = nowFn;
+  const f = makeFormatters(nowFn);
   const rand = opts.random || Math.random;
   const lex = buildLexicon();
   const ctx = { name: opts.userName || null, lastIntent: null, lastMood: null, turn: 0 };
@@ -560,7 +621,7 @@ export function createJonathan(opts = {}) {
     const def = INTENTS[u.intent];
     if (u.band === 'high') return def.confirm ? askConfirm(u) : execute(u.intent, u.slots, { band: 'high' });
     if (u.band === 'confirm') return def.group === 'chat' ? execute(u.intent, u.slots, { band: 'confirm' }) : askConfirm(u);
-    if (u.band === 'ambiguous') return askChoose(u, "I want to be sure I understand you.");
+    if (u.band === 'ambiguous') return askChoose(u, 'I want to be sure I understand you.');
     if (u.band === 'suggest') return askChoose(u, "I'm not completely sure what you meant.");
     const q = /\?\s*$/.test(u.raw);
     return out(q ? "That's a good question, but I can't answer it yet. I'm best at your day, your prayers, your diary, verses and stories. Want to try one of those?" : pick(FRIENDLY_FALLBACKS, 'fallback'),
@@ -638,11 +699,11 @@ export function createJonathan(opts = {}) {
     getContext: () => ({ ...ctx }),
     setName(nm) { ctx.name = nm; },
     exportState: () => JSON.stringify({ name: ctx.name, lastMood: ctx.lastMood }),
-    importState(j) { try { const o = JSON.parse(j); ctx.name = o.name || ctx.name; ctx.lastMood = o.lastMood || null; } catch (e) { /* ignore */ } },
+    importState(j) { try { const o = JSON.parse(j); ctx.name = o.name || ctx.name; ctx.lastMood = o.lastMood || null; } catch (_) {} },
     /** Developer tool: see how Jonathan ranks a sentence. */
     async debug(text) {
       const u = await understand(text);
       return { band: u.band, top: u.ranked.slice(0, 5).map((r) => `${r.intent} ${r.score.toFixed(2)} (lex ${r.lex.toFixed(2)}${r.neural != null ? ', neural ' + r.neural.toFixed(2) : ''})`), slots: u.slots };
     },
   };
-  }
+}
