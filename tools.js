@@ -1,5 +1,5 @@
 /* ============================================================
-   JONATHAN — v3.3 ALARM CHALLENGE SCREEN, SNOOZE & BACKUP TOOLS
+   JONATHAN — v3.4 ALARM CHALLENGE, FULL-SCREEN SLOT REMINDER & BACKUP TOOLS
    - Full-Screen Wake-Up Alarm Screen (Math, Bible Verse, Shake)
    - Stops native Android JonathanAlarmService immediately on solve/snooze
    - Snooze (5 min / 10 min) + Safe Double-Tap Emergency Stop (✕)
@@ -24,7 +24,11 @@
     'jonathan_prayers_v1',
     'jonathan_nav_state_v1',
     'jonathan_word_subtab_v1',
-    'jonathan_word_ui_v1'
+    'jonathan_word_ui_v1',
+    'jonathan_continuous_voice_v1',
+    'jonathan_memories_v1',
+    'jonathan_goals_v1',
+    'jonathan_vault_v1'
   ];
 
   const TOOLS_STYLES = `
@@ -145,6 +149,23 @@
       background: #e2e8f0;
       overflow: hidden;
       margin: 12px 0;
+    }
+
+
+    .slot-reminder-overlay {
+      background: linear-gradient(160deg, #172554 0%, #1e40af 55%, #2563eb 100%);
+    }
+
+    .slot-reminder-notes {
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 12px;
+      padding: 12px 14px;
+      font-size: 0.92rem;
+      color: #334155;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      margin: 12px 0 14px;
     }
 
     .alarm-shake-bar-fill {
@@ -526,6 +547,133 @@
     renderChallenge();
   }
 
+
+  /* ============================================================
+     1B. FULL-SCREEN ROUTINE SLOT REMINDER OVERLAY (v3.4)
+     ============================================================ */
+  async function launchSlotReminderOverlay(config, ctx) {
+    injectStyles();
+    if (activeOverlayEl) {
+      activeOverlayEl.remove();
+      activeOverlayEl = null;
+    }
+
+    const esc = ctx?.escapeHtml || ((s) => String(s || ''));
+    const slotId = config?.id || '';
+    const label = config?.slotName || config?.label || 'Routine Slot';
+    const slotTime = config?.slotTime || getNowClockStr();
+    const slotNotes = String(config?.slotNotes || '').trim();
+    const soundType = config?.soundType || 'ringtone';
+    const isNativeRinging = Boolean(config?.isNativeRinging);
+    const isTest = Boolean(config?.isTest);
+
+    if (!isNativeRinging && soundType !== 'silent') {
+      startFallbackAlarmSound(config?.ringtoneMediaId || '', ctx);
+    }
+
+    const overlay = document.createElement('div');
+    overlay.id = 'jonathan-slot-reminder-overlay';
+    overlay.className = 'alarm-overlay slot-reminder-overlay';
+    document.body.appendChild(overlay);
+    activeOverlayEl = overlay;
+
+    const closeOverlay = async () => {
+      await stopAllAlarmAudio();
+      if (overlay.parentNode) overlay.remove();
+      if (activeOverlayEl === overlay) activeOverlayEl = null;
+    };
+
+    const matchedSlot = Array.isArray(ctx?.slots) ? ctx.slots.find((s) => s.id === slotId) : null;
+
+    overlay.innerHTML = `
+      <div class="alarm-top-bar">
+        <span class="alarm-live-badge">📣 ${isTest ? 'SLOT REMINDER TEST' : 'ROUTINE SLOT TIME'}</span>
+        <button type="button" id="btn-slotrem-dismiss" class="alarm-close-x">✕ Dismiss</button>
+      </div>
+
+      <div class="alarm-clock-big">${esc(slotTime)}</div>
+      <div class="alarm-label-big">${esc(label)}</div>
+
+      <div class="alarm-card-glass">
+        <div style="font-size:0.8rem;font-weight:700;color:#1e3a8a;text-transform:uppercase;">
+          Time to Begin Your Scheduled Slot
+        </div>
+        ${
+          slotNotes
+            ? `<div class="slot-reminder-notes">${esc(slotNotes)}</div>`
+            : `<p class="muted" style="margin:10px 0 14px;font-size:0.9rem;">Stay steady and focused — God is with you in every task today.</p>`
+        }
+        <div style="display:flex;flex-direction:column;gap:9px;">
+          <button type="button" id="btn-slotrem-start" class="btn btn-primary" style="width:100%;padding:12px;">
+            🎯 Start Slot${matchedSlot?.flags?.timer ? ' & Timer' : ''}
+          </button>
+          <button type="button" id="btn-slotrem-done" class="btn btn-soft" style="width:100%;padding:11px;">
+            ✓ Mark Done Today
+          </button>
+        </div>
+      </div>
+
+      <div class="alarm-snooze-row">
+        <button type="button" id="btn-slotrem-snooze-5" class="alarm-snooze-btn">😴 Snooze 5 min</button>
+        <button type="button" id="btn-slotrem-snooze-10" class="alarm-snooze-btn">😴 Snooze 10 min</button>
+      </div>
+    `;
+
+    overlay.querySelector('#btn-slotrem-dismiss')?.addEventListener('click', closeOverlay);
+
+    overlay.querySelector('#btn-slotrem-start')?.addEventListener('click', async () => {
+      await closeOverlay();
+      if (matchedSlot) {
+        if (matchedSlot.flags?.timer && window.JonathanModules?.timer?.startForSlot) {
+          try { await window.JonathanModules.timer.startForSlot(matchedSlot, ctx); } catch (_) {}
+        }
+        if (window.JonathanModules?.media?.openFocusMode) {
+          window.JonathanModules.media.openFocusMode(matchedSlot.id, ctx);
+        } else if (ctx?.switchTab) {
+          ctx.switchTab('today');
+        }
+      } else if (ctx?.switchTab) {
+        ctx.switchTab('today');
+      }
+      if (ctx?.showToast) ctx.showToast(`🎯 Started: ${label}`);
+    });
+
+    overlay.querySelector('#btn-slotrem-done')?.addEventListener('click', async () => {
+      await closeOverlay();
+      if (slotId && !isTest) {
+        try {
+          const p2 = (n) => String(n).padStart(2, '0');
+          const d = new Date();
+          const todayStr = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+          const raw = localStorage.getItem('jonathan_slot_checks_v1');
+          const map = raw ? JSON.parse(raw) : {};
+          const list = Array.isArray(map[todayStr]) ? map[todayStr] : [];
+          if (!list.includes(slotId)) {
+            list.push(slotId);
+            map[todayStr] = list;
+            localStorage.setItem('jonathan_slot_checks_v1', JSON.stringify(map));
+          }
+        } catch (_) {}
+      }
+      if (ctx?.rerender) ctx.rerender();
+      if (ctx?.showToast) ctx.showToast(`✓ Marked "${label}" done!`);
+    });
+
+    overlay.querySelector('#btn-slotrem-snooze-5')?.addEventListener('click', async () => {
+      await closeOverlay();
+      if (window.JonathanModules?.alarms?.snoozeSlotReminder) {
+        await window.JonathanModules.alarms.snoozeSlotReminder(config, 5, ctx);
+      }
+    });
+
+    overlay.querySelector('#btn-slotrem-snooze-10')?.addEventListener('click', async () => {
+      await closeOverlay();
+      if (window.JonathanModules?.alarms?.snoozeSlotReminder) {
+        await window.JonathanModules.alarms.snoozeSlotReminder(config, 10, ctx);
+      }
+    });
+  }
+
   /* ============================================================
      2. RINGTONES & FULL OFFLINE BACKUP / RESTORE
      ============================================================ */
@@ -678,6 +826,7 @@
     getAvailableRingtones,
     getDefaultRingtoneId,
     launchAlarmChallenge,
+    launchSlotReminderOverlay,
     renderSystemTools,
     bindSystemTools
   };
