@@ -281,11 +281,14 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
@@ -297,9 +300,14 @@ public class JonathanAlarmService extends Service {
     public static final String SLOT_CHANNEL_ID = "jonathan_slot_reminder_channel_v1";
     public static final int NOTIF_ID = 9001;
     public static volatile boolean isRinging = false;
+    public static volatile String currentMode = "alarm";
+    public static volatile boolean isTestAlarm = false;
 
     private MediaPlayer mediaPlayer;
     private Vibrator vibrator;
+    private PowerManager.WakeLock serviceWakeLock;
+    private PowerManager.WakeLock screenWakeLock;
+    private AudioFocusRequest audioFocusRequest;
 
     private String safeExtra(Intent intent, String key, String fallback) {
         if (intent == null) return fallback;
@@ -380,13 +388,18 @@ public class JonathanAlarmService extends Service {
             .setFullScreenIntent(fullScreenPi, true)
             .build();
 
+        isRinging = true;
+        currentMode = mode;
+        isTestAlarm = "test_10s".equals(alarmId) || "test_slot_10s".equals(alarmId);
+
+        acquireServiceWakeLocks();
+        MainActivity.setAlarmWindowFlagsNow(true);
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
         } else {
             startForeground(NOTIF_ID, notif);
         }
-
-        isRinging = true;
         JonathanAlarmPlugin.setPendingAlarm(mode, alarmId, label, challenge, difficulty, ringtone, slotNotes, slotTime, soundType, triggerToken);
 
         if (!"silent".equals(soundType)) {
@@ -394,7 +407,7 @@ public class JonathanAlarmService extends Service {
         }
         startVibration(isSlotMode);
 
-        // Safe to release Receiver WakeLock now that Foreground Service is active
+        // Safe to release Receiver WakeLock now that Service holds its own WakeLock
         JonathanAlarmReceiver.releaseWakeLock();
 
         try {
@@ -449,11 +462,14 @@ public class JonathanAlarmService extends Service {
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build();
 
+        requestAlarmAudioFocus(attrs);
+
         // 1) Try custom cached ringtone file from Jonathan Media Library first
         File customFile = JonathanAlarmStorage.getRingtoneFile(this, ringtoneId);
         if (customFile != null && customFile.exists()) {
             try {
                 mediaPlayer = new MediaPlayer();
+                mediaPlayer.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
                 mediaPlayer.setDataSource(customFile.getAbsolutePath());
                 mediaPlayer.setAudioAttributes(attrs);
                 mediaPlayer.setLooping(true);
@@ -481,6 +497,7 @@ public class JonathanAlarmService extends Service {
             if (soundUri == null) soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
 
             mediaPlayer = new MediaPlayer();
+            mediaPlayer.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
             mediaPlayer.setDataSource(this, soundUri);
             mediaPlayer.setAudioAttributes(attrs);
             mediaPlayer.setLooping(true);
@@ -518,9 +535,79 @@ public class JonathanAlarmService extends Service {
         } catch (Exception ignored) {}
     }
 
+    @SuppressWarnings("deprecation")
+    private void acquireServiceWakeLocks() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm == null) return;
+            if (serviceWakeLock == null) {
+                serviceWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Jonathan:ServiceRingLock");
+                serviceWakeLock.setReferenceCounted(false);
+            }
+            if (!serviceWakeLock.isHeld()) {
+                serviceWakeLock.acquire(15 * 60 * 1000L);
+            }
+            if (screenWakeLock == null) {
+                screenWakeLock = pm.newWakeLock(
+                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
+                    "Jonathan:ScreenWakeLock"
+                );
+                screenWakeLock.setReferenceCounted(false);
+            }
+            if (!screenWakeLock.isHeld()) {
+                screenWakeLock.acquire(15000L);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void releaseServiceWakeLocks() {
+        try {
+            if (screenWakeLock != null && screenWakeLock.isHeld()) {
+                screenWakeLock.release();
+            }
+            screenWakeLock = null;
+        } catch (Exception ignored) {}
+        try {
+            if (serviceWakeLock != null && serviceWakeLock.isHeld()) {
+                serviceWakeLock.release();
+            }
+            serviceWakeLock = null;
+        } catch (Exception ignored) {}
+    }
+
+    private void requestAlarmAudioFocus(AudioAttributes attrs) {
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(attrs)
+                    .setAcceptsDelayedFocusGain(false)
+                    .build();
+                am.requestAudioFocus(audioFocusRequest);
+            } else {
+                am.requestAudioFocus(null, AudioManager.STREAM_ALARM, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void abandonAlarmAudioFocus() {
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioFocusRequest != null) {
+                am.abandonAudioFocusRequest(audioFocusRequest);
+                audioFocusRequest = null;
+            }
+        } catch (Exception ignored) {}
+    }
+
     private void stopAlarmNow() {
         isRinging = false;
+        isTestAlarm = false;
         JonathanAlarmReceiver.releaseWakeLock();
+        releaseServiceWakeLocks();
+        abandonAlarmAudioFocus();
         stopMediaPlayer();
         try {
             if (vibrator != null) vibrator.cancel();
@@ -920,20 +1007,44 @@ import android.content.Intent;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.WindowManager;
+import androidx.activity.OnBackPressedCallback;
 import com.getcapacitor.BridgeActivity;
 import java.lang.ref.WeakReference;
 
 public class MainActivity extends BridgeActivity {
     private static WeakReference<MainActivity> currentActivity = null;
 
+    private boolean isStrictWakeAlarmRinging() {
+        return JonathanAlarmService.isRinging
+            && "alarm".equals(JonathanAlarmService.currentMode)
+            && !JonathanAlarmService.isTestAlarm;
+    }
+
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        Intent launchIntent = getIntent();
+        boolean hasTrigger = launchIntent != null && launchIntent.getBooleanExtra("jonathan_alarm_trigger", false);
+        applyAlarmWindowFlags(hasTrigger || JonathanAlarmService.isRinging);
+
         registerPlugin(JonathanAlarmPlugin.class);
         super.onCreate(savedInstanceState);
         currentActivity = new WeakReference<>(this);
 
-        boolean triggered = JonathanAlarmPlugin.handleIncomingIntent(getIntent());
+        boolean triggered = JonathanAlarmPlugin.handleIncomingIntent(launchIntent);
         applyAlarmWindowFlags(triggered || JonathanAlarmService.isRinging);
+
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (isStrictWakeAlarmRinging()) {
+                    // Hard wake-up alarm: block Back button until challenge questions are solved
+                    return;
+                }
+                setEnabled(false);
+                getOnBackPressedDispatcher().onBackPressed();
+                setEnabled(true);
+            }
+        });
     }
 
     @Override
@@ -942,6 +1053,12 @@ public class MainActivity extends BridgeActivity {
         setIntent(intent);
         boolean triggered = JonathanAlarmPlugin.handleIncomingIntent(intent);
         applyAlarmWindowFlags(triggered || JonathanAlarmService.isRinging);
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        applyAlarmWindowFlags(JonathanAlarmService.isRinging);
     }
 
     private void applyAlarmWindowFlags(boolean ringing) {
@@ -967,11 +1084,15 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
-    public static void clearAlarmWindowFlags() {
+    public static void setAlarmWindowFlagsNow(boolean ringing) {
         MainActivity act = currentActivity != null ? currentActivity.get() : null;
         if (act != null && !act.isFinishing()) {
-            act.runOnUiThread(() -> act.applyAlarmWindowFlags(false));
+            act.runOnUiThread(() -> act.applyAlarmWindowFlags(ringing));
         }
+    }
+
+    public static void clearAlarmWindowFlags() {
+        setAlarmWindowFlagsNow(false);
     }
 }
 `;
@@ -1185,6 +1306,13 @@ for (const perm of perms) {
   if (!xml.includes(perm)) {
     xml = xml.replace('<application', `    <uses-permission android:name="${perm}" />\n    <application`);
   }
+}
+
+if (!xml.includes('android:showWhenLocked')) {
+  xml = xml.replace(
+    /(android:name="[^"]*MainActivity")/,
+    '$1\n            android:showWhenLocked="true"\n            android:turnScreenOn="true"'
+  );
 }
 
 if (!xml.includes('android.app.shortcuts')) {
