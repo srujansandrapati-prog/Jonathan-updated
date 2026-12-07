@@ -1,7 +1,11 @@
 /* ============================================================
-   JONATHAN — v2.6 BILINGUAL WORD MODULE (ENGLISH & తెలుగు):
+   JONATHAN — v3.5 BILINGUAL WORD MODULE (ENGLISH & తెలుగు):
    BIBLE VERSES, INSPIRING STORIES, NON-REPEATING ROTATION & TTS
    (100% Offline — English KJV + Telugu Scripture & Stories)
+   v3.5 Fixes:
+   - Persists Word tab EN/తెలుగు toggle across reloads while respecting System Language changes (#16)
+   - Routes "✍️ Reflect" via ctx.openDiaryBook() so it never lands on Prayer List (#55)
+   - Two-tap delete confirmation for custom verses & custom stories (#59)
    ============================================================ */
 (function () {
   window.JonathanModules = window.JonathanModules || {};
@@ -940,9 +944,21 @@
     }
   }
 
-  function getActiveLang() {
-    if (state.langOverride === 'en' || state.langOverride === 'te') return state.langOverride;
+  function getGlobalContentLang() {
     return window.JonathanLang?.getContentLang ? window.JonathanLang.getContentLang() : 'en';
+  }
+
+  function getActiveLang() {
+    const globalLang = getGlobalContentLang();
+    if (state.lastGlobalLang && state.lastGlobalLang !== globalLang) {
+      // System language was explicitly updated by user -> follow it
+      state.langOverride = null;
+      state.lastGlobalLang = globalLang;
+      saveWordUI();
+      return globalLang;
+    }
+    if (state.langOverride === 'en' || state.langOverride === 'te') return state.langOverride;
+    return globalLang;
   }
 
   function saveWordUI() {
@@ -951,6 +967,8 @@
         WORD_UI_KEY,
         JSON.stringify({
           subView: state.subView,
+          langOverride: state.langOverride,
+          lastGlobalLang: state.lastGlobalLang || getGlobalContentLang(),
           verseMood: state.verseMood,
           storyMood: state.storyMood,
           currentVerseId: state.currentVerseId,
@@ -965,7 +983,8 @@
 
   const state = {
     subView: savedUi.subView || 'verses',
-    langOverride: null, // null = follow JonathanLang.getContentLang()
+    langOverride: savedUi.langOverride === 'en' || savedUi.langOverride === 'te' ? savedUi.langOverride : null,
+    lastGlobalLang: savedUi.lastGlobalLang || getGlobalContentLang(),
     verses: [],
     stories: [],
     verseMood: savedUi.verseMood || 'all',
@@ -977,6 +996,8 @@
     addKind: 'verse',
     ttsSpeakingId: null,
     ttsRate: Number(savedUi.ttsRate) || 0.95,
+    confirmDeleteVerseId: null,
+    confirmDeleteStoryId: null,
     seededOnce: false
   };
 
@@ -1059,7 +1080,6 @@
     state.ttsSpeakingId = itemId;
     ctx.rerender();
 
-    // Prefer Jonathan's curated warm voice engine (handles chunking + personas + te-IN)
     if (window.JonathanModules?.voice?.speakWarm) {
       window.JonathanModules.voice.speakWarm(text, {
         lang: langCode === 'te' ? 'te-IN' : 'en-IN',
@@ -1189,25 +1209,32 @@
 
     const listHtml = filtered.length
       ? filtered
-          .map(
-            (v) => `
-            <div class="word-list-card">
-              <div class="word-list-top">
-                <button type="button" class="word-list-title" style="text-align:left;" data-select-verse="${v.id}">
-                  ${ctx.escapeHtml(v.reference)}
-                </button>
-                <div style="display:flex;gap:6px;">
-                  <button type="button" class="preset-btn" data-select-verse="${v.id}">${isTe ? 'తెరువు' : 'Open'}</button>
-                  ${v.isCustom ? `<button type="button" class="preset-btn" style="background:var(--danger-bg);color:var(--danger);" data-delete-verse="${v.id}">✕</button>` : ''}
+          .map((v) => {
+            const isConfirmDel = state.confirmDeleteVerseId === v.id;
+            return `
+              <div class="word-list-card">
+                <div class="word-list-top">
+                  <button type="button" class="word-list-title" style="text-align:left;" data-select-verse="${v.id}">
+                    ${ctx.escapeHtml(v.reference)}
+                  </button>
+                  <div style="display:flex;gap:6px;">
+                    <button type="button" class="preset-btn" data-select-verse="${v.id}">${isTe ? 'తెరువు' : 'Open'}</button>
+                    ${
+                      v.isCustom
+                        ? isConfirmDel
+                          ? `<button type="button" class="preset-btn" style="background:var(--danger);color:#ffffff;" data-confirm-delete-verse="${v.id}">${isTe ? 'తొలగించు?' : 'Tap to Delete'}</button>`
+                          : `<button type="button" class="preset-btn" style="background:var(--danger-bg);color:var(--danger);" data-delete-verse="${v.id}">✕</button>`
+                        : ''
+                    }
+                  </div>
+                </div>
+                <div class="word-list-preview">${ctx.escapeHtml(v.text)}</div>
+                <div class="word-mini-tags">
+                  ${(v.moodTags || []).map((t) => `<span class="word-mini-tag">${ctx.escapeHtml(t)}</span>`).join('')}
                 </div>
               </div>
-              <div class="word-list-preview">${ctx.escapeHtml(v.text)}</div>
-              <div class="word-mini-tags">
-                ${(v.moodTags || []).map((t) => `<span class="word-mini-tag">${ctx.escapeHtml(t)}</span>`).join('')}
-              </div>
-            </div>
-          `
-          )
+            `;
+          })
           .join('')
       : `<section class="card empty-state"><p class="muted">${isTe ? 'సరిపోయే వాక్యాలు లేవు.' : 'No matching verses found.'}</p></section>`;
 
@@ -1244,6 +1271,7 @@
     }
 
     const isSpeaking = Boolean(current && state.ttsSpeakingId === current.id);
+    const isConfirmDelStory = Boolean(current && state.confirmDeleteStoryId === current.id);
 
     const boredBannerHtml = `
       <section class="bored-banner">
@@ -1276,7 +1304,13 @@
             <button type="button" class="btn ${isSpeaking ? 'btn-danger' : 'btn-soft'}" id="btn-speak-story">
               ${isSpeaking ? (isTe ? '⏹ ఆపు' : '⏹ Stop Reading') : (isTe ? '🔊 కథ విను' : '🔊 Read Aloud')}
             </button>
-            ${current.isCustom ? `<button type="button" class="btn btn-danger" data-delete-story="${current.id}">${isTe ? 'తొలగించు' : 'Delete'}</button>` : ''}
+            ${
+              current.isCustom
+                ? isConfirmDelStory
+                  ? `<button type="button" class="btn btn-danger" data-confirm-delete-story="${current.id}">${isTe ? 'తొలగించడానికి నొక్కండి' : 'Tap to Delete'}</button>`
+                  : `<button type="button" class="btn btn-danger" data-delete-story="${current.id}">${isTe ? 'తొలగించు' : 'Delete'}</button>`
+                : ''
+            }
           </div>
         </article>
       `
@@ -1450,7 +1484,6 @@
         const existingVerseIds = new Set(existingVerses.map((v) => v.id));
         const existingStoryIds = new Set(existingStories.map((s) => s.id));
 
-        // Seed English verses if empty
         if (existingVerses.filter((v) => itemLang(v) === 'en').length === 0) {
           for (const v of SEED_VERSES) {
             if (!existingVerseIds.has(v.id)) {
@@ -1458,7 +1491,6 @@
             }
           }
         }
-        // Seed Telugu verses if missing (non-destructive upgrade for existing users!)
         if (existingVerses.filter((v) => itemLang(v) === 'te').length === 0) {
           for (const v of SEED_VERSES_TE) {
             if (!existingVerseIds.has(v.id)) {
@@ -1467,7 +1499,6 @@
           }
         }
 
-        // Seed English stories if empty
         if (existingStories.filter((s) => itemLang(s) === 'en').length === 0) {
           for (const s of SEED_STORIES) {
             if (!existingStoryIds.has(s.id)) {
@@ -1475,7 +1506,6 @@
             }
           }
         }
-        // Seed Telugu stories if missing
         if (existingStories.filter((s) => itemLang(s) === 'te').length === 0) {
           for (const s of SEED_STORIES_TE) {
             if (!existingStoryIds.has(s.id)) {
@@ -1546,8 +1576,11 @@
       container.querySelectorAll('[data-word-lang]').forEach((btn) => {
         btn.addEventListener('click', () => {
           stopSpeaking(false, ctx);
-          const pickedLang = btn.dataset.wordLang;
+          const pickedLang = btn.dataset.wordLang === 'te' ? 'te' : 'en';
           state.langOverride = pickedLang;
+          state.lastGlobalLang = getGlobalContentLang();
+          state.confirmDeleteVerseId = null;
+          state.confirmDeleteStoryId = null;
           const vPool = getVersesForActiveLang();
           const sPool = getStoriesForActiveLang();
           if (vPool.length && !vPool.some((v) => v.id === state.currentVerseId)) {
@@ -1565,6 +1598,8 @@
         btn.addEventListener('click', () => {
           stopSpeaking(false, ctx);
           state.subView = btn.dataset.wordSub;
+          state.confirmDeleteVerseId = null;
+          state.confirmDeleteStoryId = null;
           saveWordUI();
           ctx.rerender();
         });
@@ -1616,7 +1651,8 @@
             stopSpeaking(false, ctx);
             try { await navigator.clipboard.writeText(`${current.reference} — ${current.text}`); } catch (_) {}
             if (window.JonathanModules?.diary?.openWriteForm) window.JonathanModules.diary.openWriteForm();
-            ctx.switchTab('diary');
+            if (ctx.openDiaryBook) ctx.openDiaryBook();
+            else ctx.switchTab('diary');
             ctx.showToast(activeLang === 'te' ? 'వాక్యం కాపీ అయింది — డైరీలో పేస్ట్ చేయండి!' : 'Verse copied — ready to paste in your diary!');
           });
         }
@@ -1650,16 +1686,30 @@
               v.lastShown = new Date().toISOString();
               await ctx.db.put(ctx.STORES.VERSES, v);
               state.currentVerseId = v.id;
+              state.confirmDeleteVerseId = null;
               saveWordUI();
               ctx.rerender();
               window.scrollTo({ top: 0, behavior: 'smooth' });
             });
           });
           root.querySelectorAll('[data-delete-verse]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              state.confirmDeleteVerseId = btn.dataset.deleteVerse;
+              const temp = document.createElement('div');
+              temp.innerHTML = renderVersesView(ctx);
+              const fresh = temp.querySelector('#word-verse-list');
+              if (fresh) {
+                root.innerHTML = fresh.innerHTML;
+                bindVerseListButtons(root);
+              }
+            });
+          });
+          root.querySelectorAll('[data-confirm-delete-verse]').forEach((btn) => {
             btn.addEventListener('click', async () => {
-              const id = btn.dataset.deleteVerse;
+              const id = btn.dataset.confirmDeleteVerse;
               await ctx.db.delete(ctx.STORES.VERSES, id);
               if (state.currentVerseId === id) state.currentVerseId = null;
+              state.confirmDeleteVerseId = null;
               await ctx.refreshData();
               ctx.rerender();
               ctx.showToast('Custom verse deleted.');
@@ -1674,6 +1724,7 @@
         if (searchEl) {
           searchEl.addEventListener('input', () => {
             state.verseSearch = searchEl.value;
+            state.confirmDeleteVerseId = null;
             const temp = document.createElement('div');
             temp.innerHTML = renderVersesView(ctx);
             const fresh = temp.querySelector('#word-verse-list');
@@ -1692,6 +1743,7 @@
 
         const pickFreshStory = async (moodOverride) => {
           stopSpeaking(false, ctx);
+          state.confirmDeleteStoryId = null;
           if (moodOverride) state.storyMood = moodOverride;
           const picked = await pickNextNonRepeating(ctx.STORES.STORIES, langStories, state.storyMood, state.currentStoryId, ctx);
           if (picked) {
@@ -1720,11 +1772,19 @@
         });
 
         container.querySelectorAll('[data-delete-story]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.confirmDeleteStoryId = btn.dataset.deleteStory;
+            ctx.rerender();
+          });
+        });
+
+        container.querySelectorAll('[data-confirm-delete-story]').forEach((btn) => {
           btn.addEventListener('click', async () => {
             stopSpeaking(false, ctx);
-            const id = btn.dataset.deleteStory;
+            const id = btn.dataset.confirmDeleteStory;
             await ctx.db.delete(ctx.STORES.STORIES, id);
             if (state.currentStoryId === id) state.currentStoryId = null;
+            state.confirmDeleteStoryId = null;
             await ctx.refreshData();
             ctx.rerender();
             ctx.showToast('Custom story deleted.');
@@ -1740,6 +1800,7 @@
               s.lastShown = new Date().toISOString();
               await ctx.db.put(ctx.STORES.STORIES, s);
               state.currentStoryId = s.id;
+              state.confirmDeleteStoryId = null;
               saveWordUI();
               ctx.rerender();
               window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1799,6 +1860,7 @@
             };
             await ctx.db.put(ctx.STORES.VERSES, record);
             state.langOverride = lang;
+            state.lastGlobalLang = getGlobalContentLang();
             state.currentVerseId = record.id;
             state.verseMood = 'all';
             state.subView = 'verses';
@@ -1837,6 +1899,7 @@
             };
             await ctx.db.put(ctx.STORES.STORIES, record);
             state.langOverride = lang;
+            state.lastGlobalLang = getGlobalContentLang();
             state.currentStoryId = record.id;
             state.storyMood = 'all';
             state.subView = 'stories';
