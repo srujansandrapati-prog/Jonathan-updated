@@ -1,9 +1,9 @@
 /* ============================================================
-   JONATHAN — v2.7 LIGHTWEIGHT BILINGUAL CONVERSATIONAL AI BRAIN
+   JONATHAN — v3.5 LIGHTWEIGHT BILINGUAL CONVERSATIONAL AI BRAIN
    (0 MB, Instant, 100% Offline — English, తెలుగు & Tenglish)
    Features:
-   - Multi-turn conversation memory (remembers last topic & mood)
-   - 25+ everyday conversational topics with varied natural replies
+   - Multi-turn conversation memory (remembers last topic & variety)
+   - 15+ everyday conversational topics with varied natural replies
    - Live context awareness (clock time, date, slots done, streaks)
    - Spoken short prayers, study pep talks, good-night comfort, jokes
    - Includes phonetic Telugu fallback text so Telugu dialogues
@@ -15,8 +15,7 @@
   const mem = {
     lastTopic: null,
     lastReplyIndex: {},
-    turnCount: 0,
-    lastUserMood: null
+    turnCount: 0
   };
 
   function pickVaried(topicKey, pool) {
@@ -91,9 +90,8 @@
           out += base + TE_MATRAS[next];
           i += 1;
         } else {
-          // Inherent 'a' vowel (omit trailing 'a' at word end for natural spoken rhythm except short words)
-          const atWordEnd = !next || /[\s.,!?;:\-"'()0-9]/.test(next);
-          out += base + (atWordEnd ? 'a' : 'a');
+          // Telugu retains inherent 'a' vowel on bare consonants (including word-final)
+          out += base + 'a';
         }
       } else if (ch === 'ం') {
         out += 'm';
@@ -184,8 +182,6 @@
     ]
   };
 
-  /* Dynamic getters: read external data/jokes.json & data/prayers.json first,
-     falling back seamlessly to built-in defaults if files are not uploaded yet */
   function getPrayersPool(te) {
     const ext = window.JonathanContent?.getShortPrayers?.(te ? 'te' : 'en');
     return ext && ext.length ? ext : (te ? SHORT_PRAYERS.te : SHORT_PRAYERS.en);
@@ -211,7 +207,7 @@
     if (!clean) return null;
 
     const lower = clean.toLowerCase();
-    const name = opts.name || 'friend';
+    const name = opts.name || window.JonathanModules?.voice?.getDisplayName?.() || 'friend';
     const te = Boolean(opts.replyInTe);
     mem.turnCount += 1;
 
@@ -300,7 +296,7 @@
             text: `నేను నీ కోసం ఇవన్నీ చేయగలను ${name}:\n• నీ మనసుకు తగిన బైబిల్ వాక్యం లేదా కథ చెప్పడం\n• "బోర్ కొడుతోంది" లేదా "బద్ధకంగా ఉంది" అంటే ఉత్సాహం ఇవ్వడం\n• కొత్త స్లాట్లు, ప్రార్థనలు, డైరీ నోట్స్ సేవ్ చేయడం\n• ఫోకస్ టైమర్, పాటలు, చిన్న ప్రార్థన & జోకులు చెప్పడం!`,
             phonetic: `Nenu nee kosam ivanni cheyagalanu ${name}. Nee manasuku thagina Bible vaakyam leda katha cheppadam, kottha slots, praarthanalu save cheyadam, mariyu focus timer modalu pettadam!`
           }
-        : `Here's what I can do for you, ${name}:\n• Chat, pray with you, tell jokes, or share mood-matched Bible verses & stories\n• Create or check off schedule slots ("Create a slot for Study 7 to 9 AM with timer")\n• Add prayers or diary reflections by voice\n• Start countdowns, Pomodoros, and play your background music`;
+        : `Here's what I can do for you, ${name}:\n• Chat, pray with you, tell jokes, or share mood-matched Bible verses & stories\n• Create or check off schedule slots ("Add slot Study at 4 pm")\n• Add prayers or diary reflections by voice\n• Start countdowns, Pomodoros, and play your background music`;
       return te
         ? { display: reply.text, spoken: reply.text, phoneticTe: reply.phonetic, badge: '💡 సహాయం', topic: 'help' }
         : { display: reply, spoken: reply, badge: '💡 Capabilities', topic: 'help' };
