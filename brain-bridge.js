@@ -2,18 +2,18 @@
    JONATHAN — v3.5 BILINGUAL SMART BRAIN BRIDGE & COMPANION NLU ENGINE
    100% Private, On-Device, Zero-Cloud Intelligence (4 GB RAM Friendly)
    - Full Bilingual Replies: English + Natural తెలుగు (Telugu script & Romanized Telugu)
-   - Bible Companion: Topic/emotion verse & story search (Lexical + MiniLM), Daily Devotional
-   - Prayer Companion: Add prayer requests, list active/answered prayers, mark answered, mood prayers
-   - Schedule Assistant: What's now/next (with countdown), Free time finder, Remaining slots, Quick-add
-   - Enhanced Diary Search: Keyword, Bible book, Yesterday/Today/Last Week/Date + MiniLM semantic search
-   - Companion Hub Integration: Local Memory, Goals Tracker, Daily/Weekly Summaries, Knowledge Vault
-   - Seamless delegation to existing jonathan-brain.js (38+ intents)
+   - Wired to jonathan-brain.js (createJonathan + NeuralClient, 38+ intents)
+   - Wired to chat.js (JonathanChat.respond fallback)
+   - Separate MiniLM semantic indexes: verse, story, diary, vault, memory
+   - Unified Diary (prayerNote/freeWriting/time) & Prayer (status/createdDate) schemas
+   - Overnight-safe Schedule Assistant & full cache synchronization via refreshData()
    ============================================================ */
+import { createJonathan, NeuralClient } from './jonathan-brain.js';
 
-let brainCorePromise = null;
 let brainInstance = null;
 let activeCtx = null;
 
+const ALARMS_KEY = 'jonathan_alarms_v1';
 const PRAYERS_KEY = 'jonathan_prayers_v1';
 const SLOT_CHECKS_KEY = 'jonathan_slot_checks_v1';
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -27,16 +27,14 @@ const sessionCtx = {
   history: []
 };
 
-// Optional MiniLM Neural Worker state
+// Optional MiniLM Neural Engine status (backed by jonathan-brain.js NeuralClient)
 const neural = {
-  worker: null,
+  client: null,
   state: 'idle', // 'idle' | 'loading' | 'ready' | 'error'
   ready: false,
   progress: 0,
   message: 'Ready (Lexical Layer 1 active)',
-  listeners: new Set(),
-  pendingReqId: 0,
-  pendingMap: new Map()
+  listeners: new Set()
 };
 
 function notifyNeural() {
@@ -88,9 +86,38 @@ function toLocalDateStr(d = new Date()) {
   return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`;
 }
 
+function toLocalTimeStr(d = new Date()) {
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function normalizeTime24(t, fallback = '') {
+  if (!t) return fallback;
+  if (typeof t === 'string') {
+    const m = t.trim().match(/^(\d{1,2}):(\d{2})$/);
+    if (m) return `${pad2(Number(m[1]))}:${m[2]}`;
+    return fallback;
+  }
+  if (typeof t === 'object' && typeof t.h === 'number') {
+    return `${pad2(t.h)}:${pad2(Number(t.m) || 0)}`;
+  }
+  return fallback;
+}
+
+function normalizeRepeatDays(days, fallback = [...WEEKDAYS]) {
+  if (!Array.isArray(days) || days.length === 0) return fallback;
+  const out = [];
+  for (const item of days) {
+    if (typeof item === 'number' && WEEKDAYS[item]) out.push(WEEKDAYS[item]);
+    else if (typeof item === 'string' && WEEKDAYS.includes(item)) out.push(item);
+  }
+  const uniq = WEEKDAYS.filter((d) => out.includes(d));
+  return uniq.length ? uniq : fallback;
+}
+
 function formatTime12h(time24) {
-  if (!time24 || !time24.includes(':')) return '';
-  const [hStr, mStr] = time24.split(':');
+  const clean = normalizeTime24(time24, '');
+  if (!clean) return '';
+  const [hStr, mStr] = clean.split(':');
   let h = Number(hStr);
   const p = h >= 12 ? 'PM' : 'AM';
   h = h % 12 || 12;
@@ -98,9 +125,17 @@ function formatTime12h(time24) {
 }
 
 function toMinutes(time24) {
-  if (!time24 || !time24.includes(':')) return 0;
-  const [h, m] = time24.split(':').map(Number);
+  const clean = normalizeTime24(time24, '');
+  if (!clean) return 0;
+  const [h, m] = clean.split(':').map(Number);
   return h * 60 + m;
+}
+
+function getSlotSpanMinutes(slot) {
+  const st = toMinutes(slot.startTime);
+  let en = slot.endTime ? toMinutes(slot.endTime) : st + 45;
+  if (slot.endTime && en <= st) en += 1440; // Overnight slot (e.g., 23:00 to 01:00)
+  return { start: st, end: Math.max(st + 15, en) };
 }
 
 function minsToTime12h(totalMins) {
@@ -126,20 +161,20 @@ function formatDurationShort(mins, isTe = false) {
 
 function parseTimeFromUtterance(str) {
   const s = String(str || '');
-  // Match 6:30 am, 6 am, 18:30, 5.30 pm, 6 కి, 5:30 గంటలకు
-  const m = s.match(/\b(\d{1,2})(?:[:.](\d{2}))?\s*(a\.?m\.?|p\.?m\.?|ఉదయం|సాయంత్రం|రాత్రి|మధ్యాహ్నం)?\b/i);
+  // Supports English AM/PM + Telugu meridiem words (before or after the digits, without ASCII \b after Telugu)
+  const preMer = (s.match(/(ఉదయం|సాయంత్రం|రాత్రి|మధ్యాహ్నం)\s*\d{1,2}/) || [])[1] || '';
+  const m = s.match(/(?:^|[^\d])(\d{1,2})(?:[:.](\d{2}))?\s*(a\.?m\.?|p\.?m\.?|ఉదయం|సాయంత్రం|రాత్రి|మధ్యాహ్నం)?(?=$|[^\p{L}\p{M}\d])/iu);
   if (!m) return null;
   let h = Number(m[1]);
   const min = m[2] ? Number(m[2]) : 0;
   if (h > 23 || min > 59) return null;
-  const mer = (m[3] || '').toLowerCase();
+  const mer = (m[3] || preMer || '').toLowerCase();
   if (/p\.?m\.?|సాయంత్రం|రాత్రి|మధ్యాహ్నం/.test(mer)) {
     if (h < 12) h += 12;
   } else if (/a\.?m\.?|ఉదయం/.test(mer)) {
     if (h === 12) h = 0;
   } else if (!m[2] && !mer) {
-    // Bare number like "wake me at 6" -> if <= 5 and evening context, adjust; otherwise keep sensible
-    if (h >= 1 && h <= 4 && /evening|night|study|afternoon|pm/i.test(s)) h += 12;
+    if (h >= 1 && h <= 4 && /evening|night|study|afternoon|pm|సాయంత్రం|రాత్రి/i.test(s)) h += 12;
   }
   return `${pad2(h)}:${pad2(min)}`;
 }
@@ -159,6 +194,10 @@ function writeJsonLS(key, val) {
   try { localStorage.setItem(key, JSON.stringify(val)); } catch (_) {}
 }
 
+function isPrayerAnswered(p) {
+  return Boolean(p && (p.status === 'answered' || p.answered === true));
+}
+
 function getQuickChips(isTe, group = 'default') {
   if (isTe) {
     if (group === 'bible') return ['మరో వాక్యం చెప్పు', 'దీన్ని డైరీలో సేవ్ చేయి', 'నా కోసం ప్రార్థించు', 'ఈరోజు సారాంశం'];
@@ -173,36 +212,47 @@ function getQuickChips(isTe, group = 'default') {
 }
 
 /* ============================================================
-   1. OPTIONAL MINILM SEMANTIC WORKER BRIDGE
-      (INDEXES VERSES, STORIES, VAULT, MEMORIES & DIARY ENTRIES)
+   1. OPTIONAL MINILM SEMANTIC WORKER BRIDGE (VIA NeuralClient)
+      INDEXES SEPARATE NAMED COLLECTIONS: verse, story, diary, vault, memory
    ============================================================ */
-function postWorkerRpc(type, payload, timeoutMs = 12000) {
-  return new Promise((resolve) => {
-    if (!neural.worker || !neural.ready) {
-      resolve(null);
-      return;
-    }
-    const id = ++neural.pendingReqId;
-    const timer = setTimeout(() => {
-      neural.pendingMap.delete(id);
-      resolve(null);
-    }, timeoutMs);
-    neural.pendingMap.set(id, (res) => {
-      clearTimeout(timer);
-      resolve(res);
-    });
-    try {
-      neural.worker.postMessage({ id, type, ...payload });
-    } catch (_) {
-      clearTimeout(timer);
-      neural.pendingMap.delete(id);
-      resolve(null);
+function ensureNeuralClient() {
+  if (neural.client) return neural.client;
+  neural.client = new NeuralClient({
+    workerUrl: new URL('./ai-worker.js', import.meta.url),
+    onStatus(msg) {
+      if (!msg) return;
+      if (msg.type === 'status' || msg.type === 'progress') {
+        neural.state = 'loading';
+        neural.ready = false;
+        neural.progress = Math.max(neural.progress, Math.min(99, Math.round(Number(msg.progress) || 0)));
+        neural.message = msg.message || (msg.file ? `Loading ${msg.file} (${neural.progress}%)...` : `Loading MiniLM (${neural.progress}%)...`);
+        notifyNeural();
+      } else if (msg.type === 'ready') {
+        neural.state = 'ready';
+        neural.ready = true;
+        neural.progress = 100;
+        neural.message = 'Neural Engine ready (all-MiniLM-L6-v2 cached offline)';
+        notifyNeural();
+        indexLibraryInWorker(activeCtx);
+      } else if (msg.type === 'cleared') {
+        neural.state = 'idle';
+        neural.ready = false;
+        neural.progress = 0;
+        neural.message = 'Cleared (Lexical Layer 1 active)';
+        notifyNeural();
+      } else if (msg.type === 'error') {
+        neural.state = 'error';
+        neural.ready = false;
+        neural.message = String(msg.message || 'Could not load neural model (Layer 1 still active)');
+        notifyNeural();
+      }
     }
   });
+  return neural.client;
 }
 
 async function indexLibraryInWorker(ctx) {
-  if (!neural.worker || !neural.ready || !ctx?.db) return;
+  if (!neural.client || !neural.ready || !ctx?.db) return;
   try {
     const [verses, stories, diary] = await Promise.all([
       ctx.db.getAll(ctx.STORES.VERSES).catch(() => []),
@@ -212,77 +262,61 @@ async function indexLibraryInWorker(ctx) {
     const vaultNotes = window.JonathanModules?.companion?.listVault?.() || [];
     const memories = window.JonathanModules?.companion?.listMemories?.() || [];
 
-    const docs = [];
-    (verses || []).forEach((v) => {
-      docs.push({ id: `verse:${v.id}`, kind: 'verse', text: `${v.reference || ''} ${v.text || ''} ${(v.moodTags || []).join(' ')}` });
-    });
-    (stories || []).forEach((s) => {
-      docs.push({ id: `story:${s.id}`, kind: 'story', text: `${s.title || ''} ${s.reference || ''} ${s.takeaway || ''} ${(s.text || '').slice(0, 260)}` });
-    });
-    (diary || []).forEach((d) => {
-      docs.push({ id: `diary:${d.id}`, kind: 'diary', text: `${d.date || ''} ${d.passage || ''} ${d.message || ''} ${d.prayer || ''} ${d.notes || ''}` });
-    });
-    vaultNotes.forEach((n) => {
-      docs.push({ id: `vault:${n.id}`, kind: 'vault', text: `${n.title || ''} ${(n.tags || []).join(' ')} ${n.content || ''}` });
-    });
-    memories.forEach((m) => {
-      docs.push({ id: `mem:${m.id}`, kind: 'memory', text: `${m.category || ''} ${m.text || ''}` });
-    });
+    neural.client.index(
+      'verse',
+      (verses || []).map((v) => ({
+        id: v.id,
+        text: `${v.reference || ''} ${v.text || ''} ${(v.moodTags || []).join(' ')}`
+      }))
+    );
 
-    neural.worker.postMessage({ type: 'index', docs });
+    neural.client.index(
+      'story',
+      (stories || []).map((s) => ({
+        id: s.id,
+        text: `${s.title || ''} ${s.reference || ''} ${s.takeaway || ''} ${(s.text || '').slice(0, 260)}`
+      }))
+    );
+
+    neural.client.index(
+      'diary',
+      (diary || []).map((d) => ({
+        id: d.id,
+        text: `${d.date || ''} ${d.passage || ''} ${d.message || ''} ${d.prayerNote || d.prayer || ''} ${d.freeWriting || d.notes || ''}`
+      }))
+    );
+
+    neural.client.index(
+      'vault',
+      vaultNotes.map((n) => ({
+        id: n.id,
+        text: `${n.title || ''} ${(n.tags || []).join(' ')} ${n.content || ''}`
+      }))
+    );
+
+    neural.client.index(
+      'memory',
+      memories.map((m) => ({
+        id: m.id,
+        text: `${m.category || ''} ${m.text || ''}`
+      }))
+    );
   } catch (_) {}
 }
 
 function startNeural(ctx) {
   activeCtx = ctx || activeCtx;
-  if (neural.worker && (neural.state === 'loading' || neural.ready)) {
-    if (neural.ready) indexLibraryInWorker(activeCtx);
+  if (neural.ready) {
+    indexLibraryInWorker(activeCtx);
     return;
   }
+  if (neural.state === 'loading') return;
   try {
     neural.state = 'loading';
-    neural.progress = 5;
+    neural.progress = 3;
     neural.message = 'Starting MiniLM-L6-v2 worker...';
     notifyNeural();
-
-    const w = new Worker('./ai-worker.js', { type: 'module' });
-    neural.worker = w;
-
-    w.onmessage = (ev) => {
-      const msg = ev.data || {};
-      if (msg.id && neural.pendingMap.has(msg.id)) {
-        const cb = neural.pendingMap.get(msg.id);
-        neural.pendingMap.delete(msg.id);
-        cb(msg);
-        return;
-      }
-      if (msg.type === 'progress') {
-        neural.progress = Math.max(neural.progress, Math.min(99, Math.round(Number(msg.progress) || 0)));
-        neural.message = msg.message || `Downloading MiniLM (${neural.progress}%)...`;
-        notifyNeural();
-      } else if (msg.type === 'ready') {
-        neural.state = 'ready';
-        neural.ready = true;
-        neural.progress = 100;
-        neural.message = 'Neural Engine ready (all-MiniLM-L6-v2 cached offline)';
-        notifyNeural();
-        indexLibraryInWorker(activeCtx);
-      } else if (msg.type === 'error') {
-        neural.state = 'error';
-        neural.ready = false;
-        neural.message = String(msg.error || 'Could not load neural model (Layer 1 still active)');
-        notifyNeural();
-      }
-    };
-
-    w.onerror = (err) => {
-      neural.state = 'error';
-      neural.ready = false;
-      neural.message = String(err?.message || 'Worker error (Layer 1 still active)');
-      notifyNeural();
-    };
-
-    w.postMessage({ type: 'init' });
+    ensureNeuralClient().start();
   } catch (err) {
     neural.state = 'error';
     neural.ready = false;
@@ -297,23 +331,24 @@ function refreshSemanticIndex(ctx) {
 }
 
 async function clearNeural() {
-  if (neural.worker) {
-    try { neural.worker.terminate(); } catch (_) {}
-    neural.worker = null;
-  }
-  neural.state = 'idle';
-  neural.ready = false;
-  neural.progress = 0;
-  neural.message = 'Cleared (Lexical Layer 1 active)';
-  try {
-    if (typeof caches !== 'undefined') {
-      const names = await caches.keys();
-      for (const n of names) {
-        if (/transformers|onnx|huggingface/i.test(n)) await caches.delete(n);
+  if (neural.client) {
+    neural.client.clear();
+  } else {
+    neural.state = 'idle';
+    neural.ready = false;
+    neural.progress = 0;
+    neural.message = 'Cleared (Lexical Layer 1 active)';
+    try {
+      if (typeof caches !== 'undefined') {
+        const names = await caches.keys();
+        for (const n of names) {
+          if (/transformers|onnx|huggingface/i.test(n)) await caches.delete(n);
+        }
       }
-    }
-  } catch (_) {}
-  notifyNeural();
+    } catch (_) {}
+    try { indexedDB.deleteDatabase('jonathan-neural'); } catch (_) {}
+    notifyNeural();
+  }
 }
 
 /* ============================================================
@@ -374,29 +409,46 @@ function writePrayers(list) {
   writeJsonLS(PRAYERS_KEY, list);
 }
 
-function addPrayerRequest(rawText) {
+async function addPrayerRequest(rawText, ctx) {
   const clean = String(rawText || '').trim();
   if (!clean) return null;
   const list = readPrayers();
+  const todayStr = toLocalDateStr();
   const item = {
-    id: `pray_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    text: clean,
+    id: ctx?.db?.generateId ? ctx.db.generateId('prayer') : `prayer_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     title: clean,
-    answered: false,
-    createdAt: new Date().toISOString()
+    category: 'Personal',
+    notes: '',
+    status: 'active',
+    prayedCount: 0,
+    lastPrayedDate: '',
+    createdDate: todayStr,
+    answeredDate: '',
+    testimony: ''
   };
   list.unshift(item);
   writePrayers(list);
+  if (ctx?.refreshData) await ctx.refreshData();
+  if (ctx?.rerender) ctx.rerender();
   return item;
 }
 
-function markPrayerAnswered(query) {
+async function markPrayerAnswered(query, ctx) {
   const q = String(query || '').toLowerCase().trim();
   const list = readPrayers();
-  const idx = list.findIndex((p) => !p.answered && `${p.text || ''} ${p.title || ''}`.toLowerCase().includes(q));
+  const idx = list.findIndex((p) => !isPrayerAnswered(p) && `${p.title || ''} ${p.text || ''} ${p.notes || ''}`.toLowerCase().includes(q));
   if (idx === -1) return null;
-  list[idx] = { ...list[idx], answered: true, answeredAt: new Date().toISOString() };
+  const todayStr = toLocalDateStr();
+  list[idx] = {
+    ...list[idx],
+    title: list[idx].title || list[idx].text || 'Prayer',
+    status: 'answered',
+    answered: true,
+    answeredDate: todayStr
+  };
   writePrayers(list);
+  if (ctx?.refreshData) await ctx.refreshData();
+  if (ctx?.rerender) ctx.rerender();
   return list[idx];
 }
 
@@ -412,6 +464,7 @@ async function findBestVerse(ctx, { topic = '', query = '', isTe = false } = {})
 
   const searchTerms = [];
   if (topic && TOPIC_ALIASES[topic]) searchTerms.push(...TOPIC_ALIASES[topic]);
+  else if (topic) searchTerms.push(String(topic).toLowerCase());
   if (query) {
     String(query)
       .toLowerCase()
@@ -423,7 +476,7 @@ async function findBestVerse(ctx, { topic = '', query = '', isTe = false } = {})
   if (searchTerms.length) {
     const scored = pool
       .map((v) => {
-        const hay = `${v.reference || ''} ${v.text || ''} ${(v.moodTags || []).join(' ')}`.toLowerCase();
+        const hay = `${v.reference || ''} ${v.text || ''} ${(v.moodTags || []).join(' ')} ${(v.keywords || []).join(' ')}`.toLowerCase();
         let score = 0;
         for (const t of searchTerms) {
           if (hay.includes(t)) score += 1;
@@ -439,11 +492,10 @@ async function findBestVerse(ctx, { topic = '', query = '', isTe = false } = {})
     }
 
     // MiniLM semantic fallback when lexical finds no direct match
-    if (neural.ready && query) {
-      const sem = await postWorkerRpc('search', { query, kind: 'verse', topK: 3 }, 3500);
-      if (Array.isArray(sem?.results) && sem.results.length && sem.results[0].score >= 0.3) {
-        const vid = String(sem.results[0].id || '').replace(/^verse:/, '');
-        const hit = all.find((x) => x.id === vid);
+    if (neural.ready && neural.client && (query || topic)) {
+      const sem = await neural.client.search('verse', query || topic, 3, 3500);
+      if (Array.isArray(sem) && sem.length && sem[0].score >= 0.3) {
+        const hit = all.find((x) => x.id === sem[0].id);
         if (hit) return hit;
       }
     }
@@ -462,11 +514,10 @@ async function findBestStory(ctx, { query = '', isTe = false } = {}) {
     const q = String(query).toLowerCase().trim();
     const hit = pool.find((s) => `${s.title || ''} ${s.reference || ''} ${s.takeaway || ''} ${(s.moodTags || []).join(' ')}`.toLowerCase().includes(q));
     if (hit) return hit;
-    if (neural.ready) {
-      const sem = await postWorkerRpc('search', { query: q, kind: 'story', topK: 2 }, 3500);
-      if (Array.isArray(sem?.results) && sem.results.length && sem.results[0].score >= 0.3) {
-        const sid = String(sem.results[0].id || '').replace(/^story:/, '');
-        const semHit = all.find((x) => x.id === sid);
+    if (neural.ready && neural.client) {
+      const sem = await neural.client.search('story', q, 2, 3500);
+      if (Array.isArray(sem) && sem.length && sem[0].score >= 0.3) {
+        const semHit = all.find((x) => x.id === sem[0].id);
         if (semHit) return semHit;
       }
     }
@@ -477,12 +528,16 @@ async function findBestStory(ctx, { query = '', isTe = false } = {}) {
 /* ============================================================
    3. SCHEDULE ASSISTANT & ENHANCED DIARY SEARCH HELPERS
    ============================================================ */
-function getTodaysSlots(ctx) {
+function getSlotsForDate(ctx, dateObj = new Date()) {
   const slots = Array.isArray(ctx?.slots) ? ctx.slots : [];
-  const todayKey = WEEKDAYS[new Date().getDay()];
+  const dayKey = WEEKDAYS[dateObj.getDay()];
   return slots
-    .filter((s) => Array.isArray(s.repeatDays) && s.repeatDays.includes(todayKey) && s.startTime)
+    .filter((s) => Array.isArray(s.repeatDays) && s.repeatDays.includes(dayKey) && s.startTime)
     .sort((a, b) => a.startTime.localeCompare(b.startTime));
+}
+
+function getTodaysSlots(ctx) {
+  return getSlotsForDate(ctx, new Date());
 }
 
 function buildWhatsNextReply(ctx, isTe) {
@@ -498,10 +553,16 @@ function buildWhatsNextReply(ctx, isTe) {
   let nextSlot = null;
 
   for (const s of todays) {
-    const st = toMinutes(s.startTime);
-    const en = s.endTime ? toMinutes(s.endTime) : st + 45;
-    if (nowMins >= st && nowMins < en) currentSlot = { slot: s, minsLeft: en - nowMins };
-    else if (nowMins < st && !nextSlot) nextSlot = { slot: s, minsUntil: st - nowMins };
+    const { start: st, end: en } = getSlotSpanMinutes(s);
+    const inCurrent =
+      (nowMins >= st && nowMins < en) ||
+      (en > 1440 && nowMins < en - 1440);
+    if (inCurrent) {
+      const minsLeft = nowMins >= st ? en - nowMins : (en - 1440) - nowMins;
+      currentSlot = { slot: s, minsLeft: Math.max(1, minsLeft) };
+    } else if (nowMins < st && !nextSlot) {
+      nextSlot = { slot: s, minsUntil: st - nowMins };
+    }
   }
 
   const lines = [];
@@ -542,9 +603,8 @@ function buildFreeTimeReply(ctx, isTe) {
 
   const busy = todays
     .map((s) => {
-      const st = toMinutes(s.startTime);
-      const en = s.endTime ? toMinutes(s.endTime) : st + 45;
-      return { start: st, end: Math.max(st + 15, en) };
+      const span = getSlotSpanMinutes(s);
+      return { start: span.start, end: Math.min(1440, span.end) };
     })
     .filter((b) => b.end > dayStart && b.start < dayEnd)
     .sort((a, b) => a.start - b.start);
@@ -633,19 +693,18 @@ async function performEnhancedDiarySearch(ctx, rawQuery, isTe) {
   } else if (lower) {
     const words = lower.split(/\s+/).filter((w) => w.length > 1);
     hits = all.filter((e) => {
-      const hay = `${e.date || ''} ${e.passage || ''} ${e.message || ''} ${e.prayer || ''} ${e.notes || ''}`.toLowerCase();
+      const hay = `${e.date || ''} ${e.passage || ''} ${e.message || ''} ${e.prayerNote || e.prayer || ''} ${e.freeWriting || e.notes || ''}`.toLowerCase();
       if (hay.includes(lower)) return true;
       return words.length > 1 && words.every((w) => hay.includes(w));
     });
 
     // MiniLM semantic diary boost
-    if (neural.ready && hits.length < 2) {
-      const sem = await postWorkerRpc('search', { query: q, kind: 'diary', topK: 3 }, 3500);
-      if (Array.isArray(sem?.results)) {
-        sem.results.forEach((r) => {
-          if (r.score >= 0.32 && String(r.id || '').startsWith('diary:')) {
-            const did = r.id.slice(6);
-            const found = all.find((x) => x.id === did);
+    if (neural.ready && neural.client && hits.length < 2) {
+      const sem = await neural.client.search('diary', q, 3, 3500);
+      if (Array.isArray(sem)) {
+        sem.forEach((r) => {
+          if (r.score >= 0.32) {
+            const found = all.find((x) => x.id === r.id);
             if (found && !hits.some((h) => h.id === found.id)) hits.push(found);
           }
         });
@@ -667,7 +726,7 @@ async function performEnhancedDiarySearch(ctx, rawQuery, isTe) {
     .slice(0, 4)
     .map((e) => {
       const head = e.passage ? `${e.date} (${e.passage})` : e.date || 'Entry';
-      const body = (e.message || e.prayer || e.notes || '').trim().slice(0, 110);
+      const body = (e.message || e.prayerNote || e.prayer || e.freeWriting || e.notes || '').trim().slice(0, 110);
       return `• ${head}: ${body}`;
     })
     .join('\n');
@@ -678,30 +737,35 @@ async function performEnhancedDiarySearch(ctx, rawQuery, isTe) {
 }
 
 /* ============================================================
-   4. APP ACTION EXECUTOR FOR EXISTING JONATHAN-BRAIN.JS (38+ INTENTS)
+   4. FULL ACTION EXECUTOR FOR JONATHAN-BRAIN.JS (ALL 28 INTENT ACTIONS)
    ============================================================ */
 function buildAppActions() {
-  return {
+  const actions = {
     getUserName() {
       return window.JonathanModules?.voice?.getDisplayName?.() || 'friend';
     },
     isTeluguMode() {
       return Boolean(window.JonathanLang?.isTeluguContent?.());
     },
+
+    /* --- ALARMS --- */
     async setAlarm(o = {}) {
       const ctx = activeCtx;
-      const time = o.time || '06:00';
-      const label = o.label || 'Alarm';
+      const time = normalizeTime24(o.time, '06:00');
+      const [h] = time.split(':').map(Number);
+      const defaultLabel = h >= 4 && h < 11 ? 'Morning Wake Up' : 'Alarm';
+      const label = (o.label || '').trim() || defaultLabel;
+      const repeatDays = normalizeRepeatDays(o.repeatDays || o.repeat, [...WEEKDAYS]);
       const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
       try {
-        const raw = localStorage.getItem('jonathan_alarms_v1');
-        const list = raw ? JSON.parse(raw) : [];
+        const list = readJsonLS(ALARMS_KEY, []);
+        const arr = Array.isArray(list) ? list : [];
         const nowIso = new Date().toISOString();
-        list.push({
+        arr.push({
           id: ctx?.db?.generateId ? ctx.db.generateId('alarm') : `alarm_${Date.now()}`,
           label,
           time,
-          repeatDays: Array.isArray(o.repeatDays) ? o.repeatDays : [...WEEKDAYS],
+          repeatDays,
           enabled: true,
           challenge: o.challenge || 'math',
           difficulty: o.difficulty || 'medium',
@@ -709,10 +773,8 @@ function buildAppActions() {
           createdAt: nowIso,
           updatedAt: nowIso
         });
-        localStorage.setItem('jonathan_alarms_v1', JSON.stringify(list));
-        if (window.JonathanModules?.alarms?.load && ctx) {
-          await window.JonathanModules.alarms.load(ctx);
-        }
+        writeJsonLS(ALARMS_KEY, arr);
+        if (ctx?.refreshData) await ctx.refreshData();
         if (ctx?.rerender) ctx.rerender();
         return {
           ok: true,
@@ -724,38 +786,84 @@ function buildAppActions() {
         return { ok: false };
       }
     },
+
     async listAlarms(o = {}) {
       const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
-      try {
-        const raw = localStorage.getItem('jonathan_alarms_v1');
-        const list = raw ? JSON.parse(raw) : [];
-        const active = list.filter((a) => a.enabled);
-        if (!active.length) {
-          return {
-            ok: true,
-            say: isTe ? '⏰ ప్రస్తుతం యాక్టివ్ అలారాలు ఏవీ లేవు.' : '⏰ You have no active alarms right now.'
-          };
-        }
-        const lines = active.map((a) => `• ${formatTime12h(a.time)} — ${a.label || 'Alarm'}`).join('\n');
+      const list = readJsonLS(ALARMS_KEY, []);
+      const active = Array.isArray(list) ? list.filter((a) => a.enabled) : [];
+      if (!active.length) {
         return {
           ok: true,
-          say: isTe ? `⏰ మీ యాక్టివ్ అలారాలు:\n${lines}` : `⏰ Your active alarms:\n${lines}`
+          say: isTe ? '⏰ ప్రస్తుతం యాక్టివ్ అలారాలు ఏవీ లేవు.' : '⏰ You have no active alarms right now.'
         };
-      } catch (_) {
-        return { ok: false };
       }
+      const lines = active.map((a) => `• ${formatTime12h(a.time)} — ${a.label || 'Alarm'}`).join('\n');
+      return {
+        ok: true,
+        say: isTe ? `⏰ మీ యాక్టివ్ అలారాలు:\n${lines}` : `⏰ Your active alarms:\n${lines}`
+      };
     },
-    async addSlot(o = {}) {
+
+    async cancelAlarm(o = {}) {
+      const ctx = activeCtx;
+      const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
+      const list = readJsonLS(ALARMS_KEY, []);
+      if (!Array.isArray(list) || !list.length) {
+        return { ok: true, say: isTe ? '⏰ రద్దు చేయడానికి అలారాలు ఏవీ లేవు.' : '⏰ You have no alarms to cancel.' };
+      }
+      const targetTime = o.time ? normalizeTime24(o.time, '') : '';
+      const removeAll = /\ball\b/i.test(String(o.raw || ''));
+      let next = list;
+      let removedCount = 0;
+
+      if (removeAll) {
+        removedCount = list.length;
+        next = [];
+      } else if (targetTime) {
+        next = list.filter((a) => a.time !== targetTime);
+        removedCount = list.length - next.length;
+      } else {
+        const idx = list.findIndex((a) => a.enabled);
+        if (idx >= 0) {
+          next = list.filter((_, i) => i !== idx);
+          removedCount = 1;
+        }
+      }
+
+      if (!removedCount) {
+        return {
+          ok: false,
+          say: targetTime
+            ? `I couldn't find an alarm set for ${formatTime12h(targetTime)}.`
+            : "I couldn't find an active alarm to cancel."
+        };
+      }
+      writeJsonLS(ALARMS_KEY, next);
+      if (ctx?.refreshData) await ctx.refreshData();
+      if (ctx?.rerender) ctx.rerender();
+      return {
+        ok: true,
+        say: removeAll
+          ? `⏰ Cancelled all ${removedCount} alarms.`
+          : `⏰ Cancelled ${removedCount === 1 ? 'your alarm' : `${removedCount} alarms`}${targetTime ? ` at ${formatTime12h(targetTime)}` : ''}.`
+      };
+    },
+
+    /* --- SCHEDULE & PROGRESS --- */
+    async addScheduleSlot(o = {}) {
       const ctx = activeCtx;
       if (!ctx?.db) return { ok: false };
       const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
       const nowIso = new Date().toISOString();
+      const startTime = normalizeTime24(o.time || o.startTime, '08:00');
+      const endTime = normalizeTime24(o.endTime, '');
+      const repeatDays = normalizeRepeatDays(o.repeatDays || o.repeat, [...WEEKDAYS]);
       const rec = {
         id: ctx.db.generateId('slot'),
         name: (o.name || o.label || 'Routine Slot').trim(),
-        startTime: o.time || o.startTime || '08:00',
-        endTime: o.endTime || '',
-        repeatDays: Array.isArray(o.repeatDays) && o.repeatDays.length ? o.repeatDays : [...WEEKDAYS],
+        startTime,
+        endTime,
+        repeatDays,
         notes: o.notes || '',
         flags: { alarm: false, diary: false, timer: true, fullScreenReminder: o.fullScreenReminder !== false },
         alarmConfig: { challenge: 'math', difficulty: 'medium', ringtoneMediaId: '' },
@@ -773,33 +881,103 @@ function buildAppActions() {
           : `📅 Added "${rec.name}" at ${formatTime12h(rec.startTime)} to your schedule (with Full-Screen Ring enabled).`
       };
     },
-    async listSchedule(o = {}) {
+
+    async showSchedule(o = {}) {
       const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
-      const slots = getTodaysSlots(activeCtx);
+      const targetDate = o.date instanceof Date ? o.date : new Date();
+      const slots = getSlotsForDate(activeCtx, targetDate);
+      const dayLabel = toLocalDateStr(targetDate) === toLocalDateStr(new Date())
+        ? (isTe ? 'ఈరోజు' : 'today')
+        : targetDate.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'short' });
       if (!slots.length) {
         return {
           ok: true,
-          say: isTe ? '📅 ఈరోజు మీ షెడ్యూల్‌లో స్లాట్లు ఏవీ లేవు.' : '📅 Your schedule has no slots for today yet.'
+          say: isTe ? `📅 ${dayLabel} మీ షెడ్యూల్‌లో స్లాట్లు ఏవీ లేవు.` : `📅 Your schedule has no slots for ${dayLabel}.`
         };
       }
-      const lines = slots.slice(0, 7).map((s) => `• ${formatTime12h(s.startTime)} — ${s.name}`).join('\n');
+      const lines = slots.slice(0, 8).map((s) => `• ${formatTime12h(s.startTime)} — ${s.name}`).join('\n');
       return {
         ok: true,
-        say: isTe ? `📅 ఈరోజు మీ షెడ్యూల్:\n${lines}` : `📅 Here is your schedule for today:\n${lines}`
+        say: isTe ? `📅 ${dayLabel} మీ షెడ్యూల్:\n${lines}` : `📅 Here is your schedule for ${dayLabel}:\n${lines}`
       };
     },
+
+    async removeScheduleSlot(o = {}) {
+      const ctx = activeCtx;
+      if (!ctx?.db) return { ok: false };
+      const slots = Array.isArray(ctx.slots) ? ctx.slots : [];
+      const targetLabel = String(o.label || '').toLowerCase().trim();
+      const targetTime = o.time ? normalizeTime24(o.time, '') : '';
+      const hit = slots.find((s) => {
+        if (targetLabel && (s.name || '').toLowerCase().includes(targetLabel)) return true;
+        if (targetTime && s.startTime === targetTime) return true;
+        return false;
+      });
+      if (!hit) {
+        return { ok: false, say: "I couldn't find that slot in your schedule." };
+      }
+      await ctx.db.delete(ctx.STORES.SLOTS, hit.id);
+      const attachments = await ctx.db.getByIndex(ctx.STORES.SLOT_ATTACHMENTS, 'by_slot', hit.id).catch(() => []);
+      for (const att of attachments || []) {
+        await ctx.db.delete(ctx.STORES.SLOT_ATTACHMENTS, att.id);
+      }
+      if (ctx.refreshData) await ctx.refreshData();
+      if (ctx.rerender) ctx.rerender();
+      return { ok: true, say: `🗑️ Removed "${hit.name}" from your schedule.` };
+    },
+
+    async checkProgress() {
+      const comp = window.JonathanModules?.companion;
+      if (comp?.buildSpokenSummaryText) {
+        return { ok: true, say: `📊 ${comp.buildSpokenSummaryText('today', activeCtx)}` };
+      }
+      return { ok: true, say: buildRemainingSlotsReply(activeCtx, detectTelugu('')) };
+    },
+
+    /* --- PRAYER, BIBLE, DIARY, JOKES --- */
+    async startPrayer() {
+      if (activeCtx?.openPrayerList) activeCtx.openPrayerList();
+      const r = await actions.prayForMe({});
+      return { ok: true, say: `Opened your Prayer List.\n\n${r.say}` };
+    },
+
+    async startBibleReading() {
+      if (activeCtx?.switchTab) activeCtx.switchTab('word');
+      return { ok: true };
+    },
+
+    async writeDiary() {
+      if (window.JonathanModules?.diary?.openWriteForm) {
+        window.JonathanModules.diary.openWriteForm();
+      }
+      if (activeCtx?.openDiaryBook) activeCtx.openDiaryBook();
+      else if (activeCtx?.switchTab) activeCtx.switchTab('diary');
+      return { ok: true };
+    },
+
+    async openDiary(o = {}) {
+      if (o.date && window.JonathanModules?.diary?.openDate) {
+        window.JonathanModules.diary.openDate(toLocalDateStr(o.date));
+      }
+      if (activeCtx?.openDiaryBook) activeCtx.openDiaryBook();
+      else if (activeCtx?.switchTab) activeCtx.switchTab('diary');
+      return { ok: true };
+    },
+
     async addDiaryEntry(o = {}) {
       const ctx = activeCtx;
       if (!ctx?.db) return { ok: false };
       const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
-      const nowIso = new Date().toISOString();
+      const now = new Date();
+      const nowIso = now.toISOString();
       const rec = {
         id: ctx.db.generateId('diary'),
-        date: toLocalDateStr(new Date()),
+        date: toLocalDateStr(now),
+        time: toLocalTimeStr(now),
         passage: o.passage || '',
         message: o.text || o.message || '',
-        prayer: o.prayer || '',
-        notes: '',
+        prayerNote: o.prayerNote || o.prayer || '',
+        freeWriting: o.freeWriting || o.notes || '',
         createdAt: nowIso,
         updatedAt: nowIso
       };
@@ -811,20 +989,28 @@ function buildAppActions() {
         say: isTe ? '📖 మీ డైరీ బుక్‌లో సేవ్ చేశాను!' : '📖 Saved that to your Diary Book!'
       };
     },
+
     async searchDiary(o = {}) {
       const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
-      const reply = await performEnhancedDiarySearch(activeCtx, o.keyword || o.query || (o.date ? toLocalDateStr(o.date) : ''), isTe);
+      const q = o.keyword || o.query || (o.date ? toLocalDateStr(o.date) : '');
+      const reply = await performEnhancedDiarySearch(activeCtx, q, isTe);
       return { ok: true, say: reply || '' };
     },
+
     async getVerse(o = {}) {
       const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
       const v = await findBestVerse(activeCtx, { topic: o.mood || '', query: o.topic || '', isTe });
       sessionCtx.lastVerse = v;
-      return { ok: true, say: `✨ “${v.text}”\n— ${v.reference}` };
+      // Return data so jonathan-intents.js can combine mood empathy + verse cleanly
+      return {
+        ok: true,
+        data: { text: v.text, ref: v.reference }
+      };
     },
-    async getStory(o = {}) {
+
+    async tellStory(o = {}) {
       const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
-      const st = await findBestStory(activeCtx, { query: o.topic || '', isTe });
+      const st = await findBestStory(activeCtx, { query: o.topic || o.raw || '', isTe });
       if (!st) {
         return {
           ok: true,
@@ -833,14 +1019,18 @@ function buildAppActions() {
             : '📖 Open the Word tab to explore all built-in English & Telugu Bible stories.'
         };
       }
-      const body = String(st.text || '').slice(0, 440);
-      const takeawayLbl = isTe ? '💡 సందేశం' : '💡 Takeaway';
       return {
         ok: true,
-        say: `📖 ${st.title}${st.reference ? ` (${st.reference})` : ''}\n\n${body}${st.takeaway ? `\n\n${takeawayLbl}: ${st.takeaway}` : ''}`
+        data: {
+          title: st.title,
+          ref: st.reference || '',
+          text: String(st.text || '').slice(0, 600),
+          takeaway: st.takeaway || ''
+        }
       };
     },
-    async getJoke(o = {}) {
+
+    async tellJoke(o = {}) {
       const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
       const ext = window.JonathanContent?.getJokes?.(isTe ? 'te' : 'en');
       if (Array.isArray(ext) && ext.length) {
@@ -860,42 +1050,204 @@ function buildAppActions() {
           ];
       return { ok: true, say: `😄 ${fallback[Math.floor(Math.random() * fallback.length)]}` };
     },
-    async getPrayer(o = {}) {
+
+    async studyPep(o = {}) {
       const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
-      const topic = o.topic || '';
+      const name = actions.getUserName();
+      const ext = window.JonathanContent?.getStudyPep?.(isTe ? 'te' : 'en');
+      if (Array.isArray(ext) && ext.length) {
+        const pick = ext[Math.floor(Math.random() * ext.length)];
+        const txt = typeof pick === 'string' ? pick : pick.text;
+        return { ok: true, say: `📚 ${String(txt || '').replace(/\{name\}/g, name)}` };
+      }
+      return {
+        ok: true,
+        say: isTe
+          ? `📚 ${name}, ఈరోజే మొత్తం సిలబస్ పూర్తి చేయాల్సిన అవసరం లేదు — ముందు ఈ 25 నిమిషాలు పూర్తి ఏకాగ్రతతో చదువు!`
+          : `📚 You don't have to finish the whole syllabus today, ${name}. Just win the next 25 minutes — consistency beats intensity!`
+      };
+    },
+
+    async prayForMe(o = {}) {
+      const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
+      const topic = o.topic || detectTopicKey(o.raw || '');
       if (topic && MOOD_PRAYERS[topic]) {
         return { ok: true, say: MOOD_PRAYERS[topic][isTe ? 'te' : 'en'] };
       }
       const ext = window.JonathanContent?.getShortPrayers?.(isTe ? 'te' : 'en');
       if (Array.isArray(ext) && ext.length) {
         const p = ext[Math.floor(Math.random() * ext.length)];
-        return { ok: true, say: `🙏 ${typeof p === 'string' ? p : p.text}` };
+        const name = actions.getUserName();
+        const txt = String(typeof p === 'string' ? p : p.text).replace(/\{name\}/g, name);
+        return { ok: true, say: `🙏 ${txt}` };
       }
       return { ok: true, say: MOOD_PRAYERS.default[isTe ? 'te' : 'en'] };
     },
+
+    /* --- EXERCISE, FOCUS, TIMERS, SONGS --- */
+    async showExercise() {
+      const ctx = activeCtx;
+      const slots = Array.isArray(ctx?.slots) ? ctx.slots : [];
+      const exSlot = slots.find((s) => /exercise|workout|walk|stretch|gym/i.test(s.name || ''));
+      if (exSlot && window.JonathanModules?.media?.openFocusMode) {
+        window.JonathanModules.media.openFocusMode(exSlot.id, ctx);
+        return { ok: true, say: `🏃 Opening Focus Mode for "${exSlot.name}"!` };
+      }
+      if (ctx?.switchTab) ctx.switchTab('media');
+      return { ok: true };
+    },
+
+    async openFocusMode() {
+      const ctx = activeCtx;
+      const todays = getTodaysSlots(ctx);
+      const target = todays[0] || (ctx?.slots || [])[0];
+      if (!target) {
+        return { ok: false, say: 'Create a routine slot in Today first so I can open Focus Mode for it.' };
+      }
+      if (window.JonathanModules?.media?.openFocusMode) {
+        window.JonathanModules.media.openFocusMode(target.id, ctx);
+        return { ok: true, say: `🎯 Opening Full-Screen Focus Mode for "${target.name}"!` };
+      }
+      return { ok: false };
+    },
+
+    async startTimer(o = {}) {
+      const ctx = activeCtx;
+      const slots = Array.isArray(ctx?.slots) ? ctx.slots : [];
+      const wanted = String(o.label || o.activity || 'study').toLowerCase();
+      const match =
+        slots.find((s) => (s.name || '').toLowerCase().includes(wanted)) ||
+        slots.find((s) => s.flags?.timer) ||
+        slots[0];
+      if (!match) {
+        return { ok: false, say: 'Create a routine slot first so I can start a timer for it.' };
+      }
+      if (window.JonathanModules?.timer?.startForSlot) {
+        window.JonathanModules.timer.startForSlot(match, ctx);
+        return { ok: true, say: `⏱️ Started timer for "${match.name}". Stay focused!` };
+      }
+      return { ok: false };
+    },
+
+    async stopTimer() {
+      const ctx = activeCtx;
+      if (window.JonathanModules?.timer?.stopAndSave) {
+        const saved = await window.JonathanModules.timer.stopAndSave(ctx);
+        if (!saved) return { ok: false, say: 'No timer is running right now.' };
+        const mins = Math.max(1, Math.round((saved.duration || 0) / 60));
+        return { ok: true, data: { minutes: mins } };
+      }
+      return { ok: false };
+    },
+
+    async studyHistory() {
+      const ctx = activeCtx;
+      if (ctx?.openTimerHistory) ctx.openTimerHistory();
+      const comp = window.JonathanModules?.companion;
+      if (comp?.computeSummary) {
+        const t = comp.computeSummary('today', ctx);
+        const w = comp.computeSummary('week', ctx);
+        return {
+          ok: true,
+          data: {
+            summary: `⏱️ Focus time: ${formatDurationShort(t.totalFocusMins)} today (${t.sessionsCount} sessions) and ${formatDurationShort(w.totalFocusMins)} over the last 7 days.`
+          }
+        };
+      }
+      return { ok: true };
+    },
+
+    async playSong(o = {}) {
+      const ctx = activeCtx;
+      if (!ctx?.db) return { ok: false };
+      const allMedia = (await ctx.db.getAll(ctx.STORES.MEDIA_LIBRARY).catch(() => [])) || [];
+      const songs = allMedia.filter((m) => m.type === 'song' || String(m.mimeType || '').startsWith('audio/'));
+      if (!songs.length) {
+        return { ok: false, say: '🎵 Your Media Library has no songs yet. Add a song in the Media tab first!' };
+      }
+      const q = String(o.query || '').toLowerCase().trim();
+      const pick = (q && songs.find((s) => (s.title || '').toLowerCase().includes(q))) || songs[0];
+      if (window.JonathanAudio?.playSong) {
+        window.JonathanAudio.playSong(pick, songs);
+        return { ok: true, say: `🎵 Playing "${pick.title}".` };
+      }
+      return { ok: false };
+    },
+
+    async stopSong() {
+      if (window.JonathanAudio?.stopAndHide) {
+        window.JonathanAudio.stopAndHide();
+        return { ok: true };
+      }
+      return { ok: false };
+    },
+
+    /* --- DATA & SETTINGS --- */
+    async exportBackup() {
+      const ctx = activeCtx;
+      if (window.JonathanModules?.tools?.exportBackupJson && ctx) {
+        await window.JonathanModules.tools.exportBackupJson(ctx);
+        return { ok: true };
+      }
+      if (ctx?.openSystemSettings) ctx.openSystemSettings();
+      return { ok: true };
+    },
+
+    async importBackup() {
+      if (activeCtx?.openSystemSettings) activeCtx.openSystemSettings();
+      return { ok: true, say: 'Opened System Settings — tap "📥 Restore Backup" to choose your JSON file.' };
+    },
+
+    async setVoice(o = {}) {
+      const on = Boolean(o.on);
+      if (window.JonathanModules?.voice?.setVoiceRepliesEnabled) {
+        window.JonathanModules.voice.setVoiceRepliesEnabled(on);
+      } else {
+        try { localStorage.setItem('jonathan_voice_reply_enabled_v1', on ? '1' : '0'); } catch (_) {}
+      }
+      if (!on && window.JonathanModules?.voice?.stopSpeaking) {
+        window.JonathanModules.voice.stopSpeaking();
+      }
+      return { ok: true };
+    },
+
+    async setName(o = {}) {
+      const nm = String(o.name || '').trim();
+      if (!nm) return { ok: false };
+      if (window.JonathanModules?.voice?.setName) {
+        window.JonathanModules.voice.setName(nm);
+      }
+      if (activeCtx?.rerender) activeCtx.rerender();
+      return { ok: true };
+    },
+
     async openTab(tabId) {
       if (activeCtx?.switchTab) activeCtx.switchTab(tabId);
       return { ok: true };
     }
   };
+
+  // Internal convenience aliases
+  actions.addSlot = actions.addScheduleSlot;
+  actions.listSchedule = actions.showSchedule;
+  actions.getStory = actions.tellStory;
+  actions.getJoke = actions.tellJoke;
+  actions.getPrayer = actions.prayForMe;
+  return actions;
 }
 
-async function ensureBrainCore() {
-  if (brainInstance) return brainInstance;
-  if (!brainCorePromise) {
-    brainCorePromise = import('./jonathan-brain.js')
-      .then((mod) => {
-        const Ctor = mod.JonathanBrain || mod.default || null;
-        if (typeof Ctor === 'function') {
-          brainInstance = new Ctor({ actions: buildAppActions() });
-        } else if (typeof mod.createJonathanBrain === 'function') {
-          brainInstance = mod.createJonathanBrain({ actions: buildAppActions() });
-        }
-        return brainInstance;
-      })
-      .catch(() => null);
+function ensureBrainCore() {
+  if (!brainInstance) {
+    brainInstance = createJonathan({
+      actions: buildAppActions(),
+      neural: ensureNeuralClient(),
+      userName: window.JonathanModules?.voice?.getDisplayName?.() || null
+    });
+  } else {
+    const nm = window.JonathanModules?.voice?.getDisplayName?.();
+    if (nm && nm !== 'friend') brainInstance.setName(nm);
   }
-  return brainCorePromise;
+  return brainInstance;
 }
 
 /* ============================================================
@@ -1106,13 +1458,13 @@ async function handleUpgradedIntents(rawText, ctx) {
   if (vaultSearchMatch && vaultSearchMatch[1].trim() && comp) {
     const q = vaultSearchMatch[1].trim();
     let hits = comp.searchVault(q);
-    if (neural.ready && hits.length < 2) {
-      const sem = await postWorkerRpc('search', { query: q, kind: 'vault', topK: 3 }, 3500);
-      if (Array.isArray(sem?.results)) {
+    if (neural.ready && neural.client && hits.length < 2) {
+      const sem = await neural.client.search('vault', q, 3, 3500);
+      if (Array.isArray(sem)) {
         const allNotes = comp.listVault();
-        sem.results.forEach((r) => {
-          if (r.score >= 0.32 && String(r.id || '').startsWith('vault:')) {
-            const found = allNotes.find((x) => x.id === r.id.slice(6));
+        sem.forEach((r) => {
+          if (r.score >= 0.32) {
+            const found = allNotes.find((x) => x.id === r.id);
             if (found && !hits.some((h) => h.id === found.id)) hits.push(found);
           }
         });
@@ -1146,25 +1498,23 @@ async function handleUpgradedIntents(rawText, ctx) {
   /* --- F) PRAYER COMPANION --- */
   const addPrayerMatch = text.match(/^(?:add\s+(?:a\s+)?prayer(?:\s+request)?|pray\s+request|prayer\s+request|ప్రార్థన\s+చేర్చు|ప్రార్థన\s+రిక్వెస్ట్)[:\s,-]+(.+)$/i);
   if (addPrayerMatch && addPrayerMatch[1].trim()) {
-    const p = addPrayerRequest(addPrayerMatch[1].trim());
-    if (ctx?.rerender) ctx.rerender();
+    const p = await addPrayerRequest(addPrayerMatch[1].trim(), ctx);
     return {
       intent: 'prayer_add',
       reply: isTe
-        ? `🙏 మీ ప్రార్థన లిస్ట్‌లో చేర్చాను: “${p.text}”. దేవుడు మీ ప్రార్థన ఆలకించును గాక!`
-        : `🙏 Added to your Prayer List: “${p.text}”. May God hear and answer in His perfect time.`,
+        ? `🙏 మీ ప్రార్థన లిస్ట్‌లో చేర్చాను: “${p.title}”. దేవుడు మీ ప్రార్థన ఆలకించును గాక!`
+        : `🙏 Added to your Prayer List: “${p.title}”. May God hear and answer in His perfect time.`,
       quickReplies: getQuickChips(isTe, 'prayer')
     };
   }
 
   const ansPrayerMatch = text.match(/^(?:mark\s+prayer\s+answered|prayer\s+answered|answered\s+prayer)[:\s,-]+(.+)$/i);
   if (ansPrayerMatch && ansPrayerMatch[1].trim()) {
-    const hit = markPrayerAnswered(ansPrayerMatch[1].trim());
-    if (ctx?.rerender) ctx.rerender();
+    const hit = await markPrayerAnswered(ansPrayerMatch[1].trim(), ctx);
     return {
       intent: 'prayer_answered',
       reply: hit
-        ? (isTe ? `🙌 దేవునికి స్తుతి! “${hit.text || hit.title}” ప్రార్థనకు జవాబు వచ్చిందని గుర్తించాను!` : `🙌 Praise God! Marked “${hit.text || hit.title}” as answered in your Prayer List!`)
+        ? (isTe ? `🙌 దేవునికి స్తుతి! “${hit.title || hit.text}” ప్రార్థనకు జవాబు వచ్చిందని గుర్తించాను!` : `🙌 Praise God! Marked “${hit.title || hit.text}” as answered in your Prayer List!`)
         : (isTe ? 'ఆ పేరుతో యాక్టివ్ ప్రార్థన దొరకలేదు.' : `I couldn't find an active prayer matching “${ansPrayerMatch[1].trim()}”.`),
       quickReplies: getQuickChips(isTe, 'prayer')
     };
@@ -1173,8 +1523,8 @@ async function handleUpgradedIntents(rawText, ctx) {
   if (/(show (my )?prayer|my prayer list|list (my )?prayer|open prayer|నా ప్రార్థనలు|ప్రార్థన లిస్ట్)/i.test(lower)) {
     if (/open prayer/i.test(lower) && ctx?.openPrayerList) ctx.openPrayerList();
     const list = readPrayers();
-    const active = list.filter((p) => !p.answered);
-    const answered = list.filter((p) => p.answered);
+    const active = list.filter((p) => !isPrayerAnswered(p));
+    const answered = list.filter((p) => isPrayerAnswered(p));
     if (!list.length) {
       return {
         intent: 'prayer_list',
@@ -1184,7 +1534,7 @@ async function handleUpgradedIntents(rawText, ctx) {
         quickReplies: getQuickChips(isTe, 'prayer')
       };
     }
-    const lines = active.slice(0, 6).map((p) => `• ${p.text || p.title}`).join('\n');
+    const lines = active.slice(0, 6).map((p) => `• ${p.title || p.text}`).join('\n');
     return {
       intent: 'prayer_list',
       reply: isTe
@@ -1223,7 +1573,9 @@ async function handleUpgradedIntents(rawText, ctx) {
   if (/(అలారం\s+పెట్టు|alarm\s+pettu)/i.test(text)) {
     const t24 = parseTimeFromUtterance(text);
     if (t24) {
-      const r = await actions.setAlarm({ time: t24, label: 'Morning Wake Up', telugu: true });
+      const [hr] = t24.split(':').map(Number);
+      const lbl = hr >= 4 && hr < 11 ? 'ఉదయం అలారం' : 'అలారం';
+      const r = await actions.setAlarm({ time: t24, label: lbl, telugu: true });
       return { intent: 'alarm_set', reply: r.say, quickReplies: getQuickChips(true, 'schedule') };
     }
   }
@@ -1232,7 +1584,7 @@ async function handleUpgradedIntents(rawText, ctx) {
   if (quickSlotMatch) {
     const t24 = parseTimeFromUtterance(quickSlotMatch[2]);
     if (t24) {
-      const r = await actions.addSlot({ name: quickSlotMatch[1].trim(), time: t24, fullScreenReminder: true, telugu: isTe });
+      const r = await actions.addScheduleSlot({ name: quickSlotMatch[1].trim(), time: t24, fullScreenReminder: true, telugu: isTe });
       return { intent: 'slot_add', reply: r.say, quickReplies: getQuickChips(isTe, 'schedule') };
     }
   }
@@ -1253,7 +1605,7 @@ async function handleUpgradedIntents(rawText, ctx) {
   if (/(daily\s+devotional|morning\s+devotion|devotional|నేటి\s+వాక్యం\s+ప్రార్థన|దైనిక\s+ధ్యానం)/i.test(lower)) {
     const v = await findBestVerse(ctx, { isTe });
     sessionCtx.lastVerse = v;
-    const p = await actions.getPrayer({ telugu: isTe });
+    const p = await actions.prayForMe({ telugu: isTe });
     const header = isTe ? '🌅 నేటి దైనిక ధ్యానం' : '🌅 Daily Devotional';
     return {
       intent: 'devotional',
@@ -1284,20 +1636,22 @@ async function handleUpgradedIntents(rawText, ctx) {
       return { intent: 'verse', reply: `✨ “${v.text}”\n— ${v.reference}`, quickReplies: getQuickChips(true, 'bible') };
     }
     if (/(కథ|katha|బైబిల్\s+కథ|story)/i.test(text)) {
-      const r = await actions.getStory({ telugu: true });
-      return { intent: 'story', reply: r.say, quickReplies: getQuickChips(true, 'bible') };
+      const r = await actions.tellStory({ telugu: true });
+      const st = r.data;
+      const say = r.say || (st ? `📖 ${st.title}${st.ref ? ` (${st.ref})` : ''}\n\n${st.text}${st.takeaway ? `\n\n💡 సందేశం: ${st.takeaway}` : ''}` : '');
+      return { intent: 'story', reply: say, quickReplies: getQuickChips(true, 'bible') };
     }
     if (/(ప్రార్థన|ప్రార్థించు|prardhana|prarthana|భయం|ఆందోళన|బాధ|అలసిపోయా)/i.test(text)) {
       const topic = detectTopicKey(text);
-      const r = await actions.getPrayer({ telugu: true, topic });
+      const r = await actions.prayForMe({ telugu: true, topic });
       return { intent: 'prayer', reply: r.say, quickReplies: getQuickChips(true, 'prayer') };
     }
     if (/(జోక్|హాస్యం|నవ్వు|joke)/i.test(text)) {
-      const r = await actions.getJoke({ telugu: true });
+      const r = await actions.tellJoke({ telugu: true });
       return { intent: 'joke', reply: r.say, quickReplies: getQuickChips(true) };
     }
     if (/(షెడ్యూల్|నా\s+స్లాట్లు|ఈరోజు\s+పనులు)/i.test(text)) {
-      const r = await actions.listSchedule({ telugu: true });
+      const r = await actions.showSchedule({ telugu: true });
       return { intent: 'schedule_list', reply: r.say, quickReplies: getQuickChips(true, 'schedule') };
     }
     if (/(నమస్కారం|హలో|హాయ్|ఎలా\s+ఉన్నావ్|శుభోదయం|namaskaram|ela\s+unnav)/i.test(text)) {
@@ -1321,7 +1675,7 @@ async function handleUpgradedIntents(rawText, ctx) {
 }
 
 /* ============================================================
-   6. MAIN SAY() ROUTER (v3.5 UPGRADED + JONATHAN BRAIN + SMART FALLBACK)
+   6. MAIN SAY() ROUTER (v3.5 UPGRADED + JONATHAN BRAIN + CHAT.JS + SMART FALLBACK)
    ============================================================ */
 async function say(text, ctx) {
   activeCtx = ctx || activeCtx;
@@ -1346,42 +1700,50 @@ async function say(text, ctx) {
     return upRes;
   }
 
-  // 2) Existing JonathanBrain (38+ intents: alarms, schedule, diary, Bible, prayers, jokes)
-  const brain = await ensureBrainCore();
-  if (brain) {
+  // 2) Core JonathanBrain (38+ intents: alarms, schedule, diary, Bible, moods, timers, songs)
+  const brain = ensureBrainCore();
+  if (brain && typeof brain.say === 'function') {
     try {
-      const fn = brain.process || brain.handle || brain.respond || brain.say;
-      if (typeof fn === 'function') {
-        const res = await fn.call(brain, clean, {
-          memories: window.JonathanModules?.companion?.listMemories?.() || [],
-          history: sessionCtx.history
-        });
-        if (res && (res.reply || res.text || res.message)) {
-          const reply = String(res.reply || res.text || res.message);
-          const intent = res.intent || 'brain';
-          sessionCtx.lastUserText = clean;
-          sessionCtx.lastBotReply = reply;
-          sessionCtx.lastIntent = intent;
-          sessionCtx.history.push({ user: clean, bot: reply });
-          if (sessionCtx.history.length > 8) sessionCtx.history.shift();
-          return {
-            reply,
-            intent,
-            quickReplies: Array.isArray(res.quickReplies) && res.quickReplies.length
-              ? res.quickReplies
-              : getQuickChips(isTe)
-          };
-        }
+      const res = await brain.say(clean);
+      if (res && res.band !== 'none' && res.reply) {
+        const reply = String(res.reply);
+        const intent = res.intent || 'brain';
+        sessionCtx.lastUserText = clean;
+        sessionCtx.lastBotReply = reply;
+        sessionCtx.lastIntent = intent;
+        sessionCtx.history.push({ user: clean, bot: reply });
+        if (sessionCtx.history.length > 8) sessionCtx.history.shift();
+        return {
+          reply,
+          intent,
+          quickReplies: Array.isArray(res.quickReplies) && res.quickReplies.length
+            ? res.quickReplies
+            : getQuickChips(isTe)
+        };
       }
     } catch (_) {}
   }
 
-  // 3) Smart Local Fallback (Bilingual Help + Mood Prayers + Memory/Vault lookup)
+  // 3) Conversational Chat Engine (chat.js) + Local Memory/Vault Lookup + Friendly Fallback
   const actions = buildAppActions();
   const lower = clean.toLowerCase();
   let fallback = null;
 
-  if (/what can you do|help|features|నువ్వు ఏం చేయగలవ్/i.test(lower)) {
+  if (window.JonathanChat?.respond) {
+    const chatRes = window.JonathanChat.respond(clean, activeCtx, {
+      name: actions.getUserName(),
+      replyInTe: isTe
+    });
+    if (chatRes && (chatRes.display || chatRes.spoken)) {
+      fallback = {
+        intent: chatRes.topic || 'chat',
+        reply: chatRes.display || chatRes.spoken,
+        quickReplies: getQuickChips(isTe)
+      };
+    }
+  }
+
+  if (!fallback && /what can you do|help|features|నువ్వు ఏం చేయగలవ్/i.test(lower)) {
     fallback = {
       intent: 'help',
       reply: isTe
@@ -1389,21 +1751,7 @@ async function say(text, ctx) {
         : 'Here is what I can do 100% offline:\n• Wake-Up Alarms & Full-Screen Slot Reminders (“wake me at 6”, “add slot Study at 4 pm”)\n• Schedule Assistant (“what’s next?”, “when am I free?”, “remaining slots today”)\n• Daily & Weekly Summaries (“daily summary”, “weekly summary”)\n• Local Memory (“remember that...”), Goals (“add goal: ...”) & Knowledge Vault (“save note: ...”)\n• Bible & Prayer Companion (“verse about peace”, “daily devotional”, “add prayer: ...”)\n• Enhanced Diary Search (“search diary for Psalm”, “what did I write yesterday”)',
       quickReplies: getQuickChips(isTe)
     };
-  } else if (/verse|scripture|bible/i.test(lower)) {
-    const topic = detectTopicKey(clean);
-    const r = await actions.getVerse({ telugu: isTe, mood: topic });
-    fallback = { intent: 'verse', reply: r.say, quickReplies: getQuickChips(isTe, 'bible') };
-  } else if (/story/i.test(lower)) {
-    const r = await actions.getStory({ telugu: isTe });
-    fallback = { intent: 'story', reply: r.say, quickReplies: getQuickChips(isTe, 'bible') };
-  } else if (/joke|funny|laugh/i.test(lower)) {
-    const r = await actions.getJoke({ telugu: isTe });
-    fallback = { intent: 'joke', reply: r.say, quickReplies: getQuickChips(isTe) };
-  } else if (/pray|worried|anxious|stressed|tired|sad|exam/i.test(lower)) {
-    const topic = detectTopicKey(clean);
-    const r = await actions.getPrayer({ telugu: isTe, topic });
-    fallback = { intent: 'prayer', reply: r.say, quickReplies: getQuickChips(isTe, 'prayer') };
-  } else {
+  } else if (!fallback) {
     const memHits = window.JonathanModules?.companion?.searchMemories?.(clean) || [];
     const vaultHits = window.JonathanModules?.companion?.searchVault?.(clean) || [];
     if (memHits.length) {
@@ -1418,15 +1766,6 @@ async function say(text, ctx) {
         reply: isTe
           ? `📚 మీ నాలెడ్జ్ వాల్ట్ (${vaultHits[0].title}) నుండి:\n${vaultHits[0].content.slice(0, 260)}`
           : `📚 From your Knowledge Vault (${vaultHits[0].title}):\n${vaultHits[0].content.slice(0, 260)}`,
-        quickReplies: getQuickChips(isTe)
-      };
-    } else if (window.JonathanChat?.reply) {
-      const chatRes = window.JonathanChat.reply(clean, activeCtx);
-      fallback = {
-        intent: 'chat',
-        reply: typeof chatRes === 'string'
-          ? chatRes
-          : (chatRes?.text || (isTe ? 'నేను మీతోనే ఉన్నాను! వాక్యం, ప్రార్థన, తర్వాతి స్లాట్ లేదా ఈరోజు సారాంశం అడగండి.' : "I'm here with you! Ask for a verse, daily summary, what's next, or say “Remember that...”." )),
         quickReplies: getQuickChips(isTe)
       };
     } else {
