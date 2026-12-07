@@ -1,10 +1,10 @@
 /* ============================================================
-   JONATHAN — v3.4 PRIVATE OFFLINE COMPANION HUB
+   JONATHAN — v3.5 PRIVATE OFFLINE COMPANION HUB (WITH VAULT FILE UPLOAD)
    100% On-Device, Zero-Cloud Modules:
      1) 📊 Daily & Weekly Summaries (live stats from Slots, Timers, Diary, Prayers & Goals)
      2) 🎯 Goals Tracker (progress bars, +/- steps, deadlines, categories)
      3) 🧠 Local Memory Manager (user-approved facts & preferences for Jonathan)
-     4) 📚 Knowledge Vault (private study/Bible/life notes + Voice Dictation + Search)
+     4) 📚 Knowledge Vault (notes + multi-file formula sheet upload in IndexedDB + Offline Viewer)
    ============================================================ */
 (function () {
   window.JonathanModules = window.JonathanModules || {};
@@ -195,6 +195,170 @@
       color: var(--danger);
     }
 
+
+    .comp-file-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      margin-top: 10px;
+    }
+
+    .comp-file-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      max-width: 100%;
+      padding: 6px 10px;
+      border-radius: 10px;
+      background: var(--accent-soft);
+      border: 1px solid #bfdbfe;
+      color: var(--primary);
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-align: left;
+    }
+
+    .comp-file-chip-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 210px;
+    }
+
+    .comp-file-chip-size {
+      font-weight: 500;
+      color: var(--text-muted);
+      font-size: 0.72rem;
+      flex-shrink: 0;
+    }
+
+    .comp-upload-box {
+      border: 1.5px dashed #93c5fd;
+      background: var(--accent-soft);
+      border-radius: 12px;
+      padding: 12px;
+      text-align: center;
+    }
+
+    .comp-draft-files {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 10px;
+      text-align: left;
+    }
+
+    .comp-draft-file-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 10px;
+      border-radius: 9px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 0.8rem;
+    }
+
+    .vault-viewer-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 2300;
+      background: rgba(15, 23, 42, 0.92);
+      display: flex;
+      flex-direction: column;
+      padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+      color: #ffffff;
+    }
+
+    .vault-viewer-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 14px;
+      background: #172554;
+      border-bottom: 1px solid rgba(191, 219, 254, 0.25);
+    }
+
+    .vault-viewer-title {
+      font-size: 0.92rem;
+      font-weight: 700;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .vault-viewer-body {
+      flex: 1;
+      overflow: auto;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 12px;
+      -webkit-overflow-scrolling: touch;
+    }
+
+    .vault-viewer-img {
+      display: block;
+      max-width: 100%;
+      height: auto;
+      border-radius: 8px;
+      transform-origin: top left;
+      transition: width 0.15s ease;
+    }
+
+    .vault-viewer-text {
+      width: 100%;
+      max-width: 780px;
+      height: 100%;
+      overflow: auto;
+      background: #ffffff;
+      color: #0f172a;
+      border-radius: 12px;
+      padding: 16px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.86rem;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .vault-viewer-pdf {
+      width: 100%;
+      height: 100%;
+      border: none;
+      border-radius: 10px;
+      background: #ffffff;
+    }
+
+    .vault-viewer-foot {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 10px 14px;
+      background: #172554;
+      border-top: 1px solid rgba(191, 219, 254, 0.25);
+    }
+
+    .vault-viewer-btn {
+      padding: 8px 12px;
+      border-radius: 9px;
+      background: rgba(255, 255, 255, 0.16);
+      color: #ffffff;
+      font-size: 0.8rem;
+      font-weight: 700;
+    }
+
+    .vault-viewer-btn.primary {
+      background: #2563eb;
+      color: #ffffff;
+    }
+
     .comp-search-row {
       display: flex;
       gap: 8px;
@@ -276,6 +440,299 @@
     return hits / words.length;
   }
 
+
+  /* ============================================================
+     1B. DEDICATED OFFLINE INDEXEDDB FOR VAULT ATTACHMENTS (v3.5)
+     Stores PDFs, formula sheet images & study files without localStorage limits
+     ============================================================ */
+  const VAULT_FILES_DB = 'jonathan_vault_files_db';
+  const VAULT_FILES_STORE = 'files';
+  let vaultFilesDbPromise = null;
+
+  function openVaultFilesDB() {
+    if (vaultFilesDbPromise) return vaultFilesDbPromise;
+    vaultFilesDbPromise = new Promise((resolve, reject) => {
+      const req = indexedDB.open(VAULT_FILES_DB, 1);
+      req.onupgradeneeded = (ev) => {
+        const idb = ev.target.result;
+        if (!idb.objectStoreNames.contains(VAULT_FILES_STORE)) {
+          idb.createObjectStore(VAULT_FILES_STORE, { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    return vaultFilesDbPromise;
+  }
+
+  async function runVaultFileTx(mode, op) {
+    const idb = await openVaultFilesDB();
+    return new Promise((resolve, reject) => {
+      const tx = idb.transaction(VAULT_FILES_STORE, mode);
+      const store = tx.objectStore(VAULT_FILES_STORE);
+      const req = op(store);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function saveVaultFileBlob(fileObj) {
+    const rec = {
+      id: genId('vfile'),
+      name: String(fileObj.name || 'Attachment'),
+      mimeType: String(fileObj.type || guessMimeFromName(fileObj.name)),
+      size: Number(fileObj.size) || 0,
+      blob: fileObj,
+      createdAt: new Date().toISOString()
+    };
+    await runVaultFileTx('readwrite', (s) => s.put(rec));
+    return { id: rec.id, name: rec.name, mimeType: rec.mimeType, size: rec.size };
+  }
+
+  async function getVaultFileRecord(fileId) {
+    try {
+      return await runVaultFileTx('readonly', (s) => s.get(fileId));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function deleteVaultFileBlob(fileId) {
+    if (!fileId) return;
+    try {
+      await runVaultFileTx('readwrite', (s) => s.delete(fileId));
+    } catch (_) {}
+  }
+
+  function guessMimeFromName(name = '') {
+    const ext = String(name).toLowerCase().split('.').pop();
+    const map = {
+      pdf: 'application/pdf',
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      webp: 'image/webp',
+      gif: 'image/gif',
+      txt: 'text/plain',
+      md: 'text/markdown',
+      csv: 'text/csv',
+      json: 'application/json',
+      doc: 'application/msword',
+      docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      ppt: 'application/vnd.ms-powerpoint',
+      pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      xls: 'application/vnd.ms-excel',
+      xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    };
+    return map[ext] || 'application/octet-stream';
+  }
+
+  function formatFileSize(bytes = 0) {
+    const b = Number(bytes) || 0;
+    if (b < 1024) return `${b} B`;
+    if (b < 1024 * 1024) return `${Math.round(b / 1024)} KB`;
+    return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function getFileIcon(name = '', mime = '') {
+    const m = String(mime || '').toLowerCase();
+    const n = String(name || '').toLowerCase();
+    if (m.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(n)) return '🖼️';
+    if (m === 'application/pdf' || /\.pdf$/i.test(n)) return '📄';
+    if (m.startsWith('text/') || /\.(txt|md|csv|json)$/i.test(n)) return '📝';
+    return '📎';
+  }
+
+  function isTextLikeFile(name = '', mime = '') {
+    const m = String(mime || '').toLowerCase();
+    const n = String(name || '').toLowerCase();
+    return m.startsWith('text/') || m === 'application/json' || /\.(txt|md|csv|json)$/i.test(n);
+  }
+
+  function isImageFile(name = '', mime = '') {
+    const m = String(mime || '').toLowerCase();
+    const n = String(name || '').toLowerCase();
+    return m.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(n);
+  }
+
+  function isPdfFile(name = '', mime = '') {
+    const m = String(mime || '').toLowerCase();
+    const n = String(name || '').toLowerCase();
+    return m === 'application/pdf' || /\.pdf$/i.test(n);
+  }
+
+  function titleFromFilename(name = '') {
+    return String(name || '')
+      .replace(/\.[^.]+$/, '')
+      .replace(/[_-]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  /* ============================================================
+     1C. FULL-SCREEN OFFLINE VAULT FILE VIEWER (IMAGE / TEXT / PDF / SHARE)
+     ============================================================ */
+  let activeViewerUrl = null;
+
+  function closeVaultFileViewer() {
+    const el = document.getElementById('jonathan-vault-viewer');
+    if (el) el.remove();
+    if (activeViewerUrl) {
+      try { URL.revokeObjectURL(activeViewerUrl); } catch (_) {}
+      activeViewerUrl = null;
+    }
+    if (window.JonathanModules?.voice?.stopSpeaking) {
+      window.JonathanModules.voice.stopSpeaking();
+    }
+  }
+
+  async function openVaultFileViewer(note, fileIndex, ctx) {
+    closeVaultFileViewer();
+    const files = Array.isArray(note?.files) ? note.files : [];
+    const meta = files[fileIndex];
+    if (!meta) return;
+
+    const rec = await getVaultFileRecord(meta.id);
+    if (!rec || !rec.blob) {
+      ctx?.showToast?.('File not found in local device storage.');
+      return;
+    }
+
+    const esc = ctx?.escapeHtml || ((s) => String(s || ''));
+    const mime = rec.mimeType || meta.mimeType || guessMimeFromName(meta.name);
+    const name = rec.name || meta.name || 'Attachment';
+    const blob = rec.blob;
+    const isImg = isImageFile(name, mime);
+    const isTxt = isTextLikeFile(name, mime);
+    const isPdf = isPdfFile(name, mime);
+
+    let zoomPct = 100;
+    let textContent = '';
+    if (isTxt) {
+      try { textContent = await blob.text(); } catch (_) { textContent = '(Could not decode text file)'; }
+    } else {
+      activeViewerUrl = URL.createObjectURL(blob);
+    }
+
+    const viewer = document.createElement('div');
+    viewer.id = 'jonathan-vault-viewer';
+    viewer.className = 'vault-viewer-backdrop';
+    document.body.appendChild(viewer);
+
+    const triggerDownload = () => {
+      const dlUrl = activeViewerUrl || URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = dlUrl;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      if (!activeViewerUrl) setTimeout(() => URL.revokeObjectURL(dlUrl), 1500);
+      ctx?.showToast?.(`💾 Saved ${name}`);
+    };
+
+    const triggerShareOrOpen = async () => {
+      try {
+        const shareFile = new File([blob], name, { type: mime });
+        if (navigator.share && (!navigator.canShare || navigator.canShare({ files: [shareFile] }))) {
+          await navigator.share({ title: name, files: [shareFile] });
+          return;
+        }
+      } catch (err) {
+        if (String(err?.name || '') === 'AbortError') return;
+      }
+      triggerDownload();
+    };
+
+    let bodyHtml = '';
+    if (isImg) {
+      bodyHtml = `<img id="vv-img" class="vault-viewer-img" src="${activeViewerUrl}" alt="${esc(name)}" style="width:100%;" />`;
+    } else if (isTxt) {
+      bodyHtml = `<pre class="vault-viewer-text">${esc(textContent)}</pre>`;
+    } else if (isPdf) {
+      bodyHtml = `
+        <div style="width:100%;height:100%;display:flex;flex-direction:column;gap:10px;max-width:820px;">
+          <iframe class="vault-viewer-pdf" src="${activeViewerUrl}" title="${esc(name)}" style="flex:1;min-height:260px;"></iframe>
+          <div style="text-align:center;font-size:0.78rem;color:#cbd5e1;">
+            If Android WebView doesn't render the PDF preview inline, tap <strong>📤 Open in PDF App</strong> below.
+          </div>
+        </div>
+      `;
+    } else {
+      bodyHtml = `
+        <div style="text-align:center;max-width:360px;background:rgba(255,255,255,0.08);padding:24px;border-radius:16px;">
+          <div style="font-size:3rem;margin-bottom:8px;">${getFileIcon(name, mime)}</div>
+          <div style="font-weight:700;font-size:1rem;word-break:break-word;margin-bottom:6px;">${esc(name)}</div>
+          <div style="font-size:0.82rem;color:#cbd5e1;margin-bottom:16px;">${formatFileSize(rec.size || meta.size)} • Stored offline in Knowledge Vault</div>
+          <button type="button" id="vv-center-open" class="vault-viewer-btn primary" style="width:100%;padding:11px;">📤 Open / Share with App</button>
+        </div>
+      `;
+    }
+
+    const hasPrev = fileIndex > 0;
+    const hasNext = fileIndex < files.length - 1;
+
+    viewer.innerHTML = `
+      <div class="vault-viewer-bar">
+        <div class="vault-viewer-title">${getFileIcon(name, mime)} ${esc(name)}</div>
+        <span style="font-size:0.74rem;color:#bfdbfe;white-space:nowrap;">${formatFileSize(rec.size || meta.size)}</span>
+        <button type="button" id="vv-close" class="vault-viewer-btn" style="padding:6px 10px;">✕</button>
+      </div>
+      <div class="vault-viewer-body" id="vv-body">${bodyHtml}</div>
+      <div class="vault-viewer-foot">
+        ${hasPrev ? '<button type="button" id="vv-prev" class="vault-viewer-btn">◀ Prev</button>' : ''}
+        ${
+          isImg
+            ? '<button type="button" id="vv-zoom-out" class="vault-viewer-btn">➖</button>' +
+              '<button type="button" id="vv-zoom-reset" class="vault-viewer-btn">100%</button>' +
+              '<button type="button" id="vv-zoom-in" class="vault-viewer-btn">➕ Zoom</button>'
+            : ''
+        }
+        ${isTxt ? '<button type="button" id="vv-speak" class="vault-viewer-btn">🔊 Listen</button><button type="button" id="vv-copy" class="vault-viewer-btn">📋 Copy</button>' : ''}
+        <button type="button" id="vv-share" class="vault-viewer-btn primary">📤 Open / Share</button>
+        <button type="button" id="vv-dl" class="vault-viewer-btn">💾 Save</button>
+        ${hasNext ? '<button type="button" id="vv-next" class="vault-viewer-btn">Next ▶</button>' : ''}
+      </div>
+    `;
+
+    viewer.querySelector('#vv-close')?.addEventListener('click', closeVaultFileViewer);
+    viewer.querySelector('#vv-share')?.addEventListener('click', triggerShareOrOpen);
+    viewer.querySelector('#vv-center-open')?.addEventListener('click', triggerShareOrOpen);
+    viewer.querySelector('#vv-dl')?.addEventListener('click', triggerDownload);
+    viewer.querySelector('#vv-prev')?.addEventListener('click', () => openVaultFileViewer(note, fileIndex - 1, ctx));
+    viewer.querySelector('#vv-next')?.addEventListener('click', () => openVaultFileViewer(note, fileIndex + 1, ctx));
+
+    if (isImg) {
+      const imgEl = viewer.querySelector('#vv-img');
+      const resetBtn = viewer.querySelector('#vv-zoom-reset');
+      const applyZoom = (next) => {
+        zoomPct = Math.max(100, Math.min(350, next));
+        if (imgEl) {
+          imgEl.style.width = `${zoomPct}%`;
+          imgEl.style.maxWidth = zoomPct > 100 ? 'none' : '100%';
+        }
+        if (resetBtn) resetBtn.textContent = `${zoomPct}%`;
+      };
+      viewer.querySelector('#vv-zoom-in')?.addEventListener('click', () => applyZoom(zoomPct + 50));
+      viewer.querySelector('#vv-zoom-out')?.addEventListener('click', () => applyZoom(zoomPct - 50));
+      resetBtn?.addEventListener('click', () => applyZoom(100));
+    }
+
+    if (isTxt) {
+      viewer.querySelector('#vv-speak')?.addEventListener('click', () => {
+        if (window.JonathanModules?.voice?.speakWarm) {
+          window.JonathanModules.voice.speakWarm(textContent.slice(0, 3500));
+        }
+      });
+      viewer.querySelector('#vv-copy')?.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(textContent);
+          ctx?.showToast?.('📋 File text copied!');
+        } catch (_) {}
+      });
+    }
+  }
+
   const state = {
     subTab: (() => {
       try {
@@ -295,7 +752,7 @@
     showGoalForm: false,
     showVaultForm: false,
     editingVaultId: null,
-    vaultDraft: { title: '', category: 'study', tags: '', content: '' },
+    vaultDraft: { title: '', category: 'study', tags: '', content: '', existingFiles: [], pendingFiles: [], removedFileIds: [] },
     confirmDelId: null
   };
 
@@ -430,10 +887,11 @@
     return [...state.vault].sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
   }
 
-  function saveVaultNote({ id, title, content, category = 'study', tags = [] }) {
+  function saveVaultNote({ id, title, content, category = 'study', tags = [], files = null }) {
     const cleanTitle = String(title || '').trim();
     const cleanContent = String(content || '').trim();
-    if (!cleanTitle && !cleanContent) return null;
+    const hasFiles = Array.isArray(files) && files.length > 0;
+    if (!cleanTitle && !cleanContent && !hasFiles) return null;
     const list = listVault();
     const nowIso = new Date().toISOString();
     const tagArr = Array.isArray(tags)
@@ -443,12 +901,14 @@
     if (id) {
       const idx = list.findIndex((v) => v.id === id);
       if (idx !== -1) {
+        const nextFiles = Array.isArray(files) ? files : (Array.isArray(list[idx].files) ? list[idx].files : []);
         list[idx] = {
           ...list[idx],
-          title: cleanTitle || 'Untitled Note',
+          title: cleanTitle || (nextFiles[0]?.name ? titleFromFilename(nextFiles[0].name) : 'Untitled Note'),
           content: cleanContent,
           category: ['study', 'bible', 'life', 'idea'].includes(category) ? category : 'study',
           tags: tagArr,
+          files: nextFiles,
           updatedAt: nowIso
         };
         state.vault = list;
@@ -457,12 +917,14 @@
       }
     }
 
+    const cleanFiles = Array.isArray(files) ? files : [];
     const note = {
       id: genId('vault'),
-      title: cleanTitle || cleanContent.slice(0, 42),
+      title: cleanTitle || (cleanFiles[0]?.name ? titleFromFilename(cleanFiles[0].name) : cleanContent.slice(0, 42)),
       content: cleanContent,
       category: ['study', 'bible', 'life', 'idea'].includes(category) ? category : 'study',
       tags: tagArr,
+      files: cleanFiles,
       createdAt: nowIso,
       updatedAt: nowIso
     };
@@ -473,7 +935,12 @@
   }
 
   function deleteVaultNote(id) {
-    state.vault = listVault().filter((v) => v.id !== id);
+    const all = listVault();
+    const target = all.find((v) => v.id === id);
+    if (target && Array.isArray(target.files)) {
+      target.files.forEach((f) => deleteVaultFileBlob(f.id));
+    }
+    state.vault = all.filter((v) => v.id !== id);
     writeJsonLS(VAULT_KEY, state.vault);
   }
 
@@ -482,7 +949,10 @@
     const q = String(query || '').trim();
     if (!q) return list;
     return list
-      .map((n) => ({ n, s: scoreMatch(q, `${n.title} ${n.content} ${(n.tags || []).join(' ')} ${n.category}`) }))
+      .map((n) => {
+        const fileNames = (n.files || []).map((f) => f.name).join(' ');
+        return { n, s: scoreMatch(q, `${n.title} ${n.content} ${(n.tags || []).join(' ')} ${n.category} ${fileNames}`) };
+      })
       .filter((x) => x.s >= 0.35)
       .sort((a, b) => b.s - a.s)
       .map((x) => x.n);
@@ -831,6 +1301,37 @@
       visible = visible.filter((n) => n.category === state.vaultFilter);
     }
 
+    const existingDraftFiles = Array.isArray(state.vaultDraft.existingFiles) ? state.vaultDraft.existingFiles : [];
+    const pendingDraftFiles = Array.isArray(state.vaultDraft.pendingFiles) ? state.vaultDraft.pendingFiles : [];
+    const totalDraftFiles = existingDraftFiles.length + pendingDraftFiles.length;
+
+    const draftFilesHtml = totalDraftFiles > 0
+      ? `<div class="comp-draft-files">
+           ${existingDraftFiles
+             .map((f, idx) => `
+               <div class="comp-draft-file-row">
+                 <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                   ${getFileIcon(f.name, f.mimeType)} <strong>${esc(f.name)}</strong>
+                   <span class="muted" style="font-size:0.72rem;">(${formatFileSize(f.size)})</span>
+                 </span>
+                 <button type="button" class="comp-mini-btn danger" data-cv-rm-existing="${idx}" style="padding:3px 8px;">✕</button>
+               </div>
+             `)
+             .join('')}
+           ${pendingDraftFiles
+             .map((f, idx) => `
+               <div class="comp-draft-file-row" style="border-color:#93c5fd;">
+                 <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                   ${getFileIcon(f.name, f.type)} <strong>${esc(f.name)}</strong>
+                   <span class="muted" style="font-size:0.72rem;">(${formatFileSize(f.size)} • ready)</span>
+                 </span>
+                 <button type="button" class="comp-mini-btn danger" data-cv-rm-pending="${idx}" style="padding:3px 8px;">✕</button>
+               </div>
+             `)
+             .join('')}
+         </div>`
+      : '';
+
     const formHtml = state.showVaultForm
       ? `<form id="comp-vault-form" class="card">
            <div class="card-header">
@@ -853,15 +1354,36 @@
              </div>
              <div>
                <label class="form-label" for="cv-tags">Tags (comma separated)</label>
-               <input id="cv-tags" class="form-input" type="text" placeholder="gate, machines, grace" value="${esc(state.vaultDraft.tags)}" />
+               <input id="cv-tags" class="form-input" type="text" placeholder="gate, formulas, machines" value="${esc(state.vaultDraft.tags)}" />
              </div>
            </div>
+
+           <div class="form-group">
+             <label class="form-label">📎 Attach Formula Sheets / PDFs / Images / Text Files</label>
+             <div class="comp-upload-box">
+               <button type="button" id="btn-cv-pick-files" class="btn btn-soft" style="background:#ffffff;border:1px solid #bfdbfe;color:var(--primary);">
+                 📎 Choose Files (PDF, Photos, TXT, MD, Docs)
+               </button>
+               <input
+                 type="file"
+                 id="inp-cv-files"
+                 multiple
+                 accept="image/*,.pdf,.txt,.md,.csv,.json,.doc,.docx,.xls,.xlsx,.ppt,.pptx"
+                 style="display:none;"
+               />
+               <div class="muted" style="font-size:0.74rem;margin-top:6px;">
+                 Stored 100% offline in IndexedDB (no typing needed • .txt/.md files auto-import text!).
+               </div>
+               ${draftFilesHtml}
+             </div>
+           </div>
+
            <div class="form-group">
              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-               <label class="form-label" for="cv-content" style="margin:0;">Note Content *</label>
+               <label class="form-label" for="cv-content" style="margin:0;">Note Content ${totalDraftFiles > 0 ? '(optional when files attached)' : '*'}</label>
                <button type="button" id="btn-cv-dictate" class="comp-mini-btn primary">🎙️ Dictate</button>
              </div>
-             <textarea id="cv-content" class="form-textarea" style="min-height:110px;" required placeholder="Write or dictate key notes, formulas, or insights...">${esc(state.vaultDraft.content)}</textarea>
+             <textarea id="cv-content" class="form-textarea" style="min-height:96px;" ${totalDraftFiles > 0 ? '' : 'required'} placeholder="Write, dictate, or leave blank if you attached a formula sheet...">${esc(state.vaultDraft.content)}</textarea>
            </div>
            <button type="submit" class="btn btn-primary" style="width:100%;">💾 Save to Knowledge Vault</button>
          </form>`
@@ -869,14 +1391,18 @@
 
     return `
       <div class="schedule-toolbar">
-        <div class="muted" style="font-size:0.84rem;font-weight:700;">📚 Knowledge Vault (${allNotes.length} Notes)</div>
-        <button type="button" id="btn-cv-new" class="btn btn-primary">+ Add Note</button>
+        <div class="muted" style="font-size:0.84rem;font-weight:700;">📚 Knowledge Vault (${allNotes.length})</div>
+        <div style="display:flex;gap:6px;">
+          <button type="button" id="btn-cv-quick-upload" class="btn btn-soft" style="padding:8px 11px;font-size:0.82rem;background:var(--accent-soft);color:var(--primary);border:1px solid #bfdbfe;">📎 Upload File</button>
+          <input type="file" id="inp-cv-quick-files" multiple accept="image/*,.pdf,.txt,.md,.csv,.json,.doc,.docx,.xls,.xlsx,.ppt,.pptx" style="display:none;" />
+          <button type="button" id="btn-cv-new" class="btn btn-primary" style="padding:8px 11px;font-size:0.82rem;">+ Add Note</button>
+        </div>
       </div>
 
       ${formHtml}
 
       <div class="comp-search-row">
-        <input id="cv-search" class="form-input" type="search" placeholder="Search notes, formulas, tags..." value="${esc(state.vaultSearch)}" style="flex:1;" />
+        <input id="cv-search" class="form-input" type="search" placeholder="Search notes, filenames, formulas, tags..." value="${esc(state.vaultSearch)}" style="flex:1;" />
         <select id="cv-filter" class="form-select" style="width:auto;">
           <option value="all" ${state.vaultFilter === 'all' ? 'selected' : ''}>All</option>
           <option value="study" ${state.vaultFilter === 'study' ? 'selected' : ''}>Study</option>
@@ -891,26 +1417,45 @@
           ? `<section class="card empty-state">
                <div class="empty-icon">📚</div>
                <div class="empty-title">${allNotes.length === 0 ? 'Your Knowledge Vault is empty' : 'No matching notes'}</div>
-               <p class="muted">Store study formulas, Bible insights, and personal references offline—searchable anytime by text or Smart Brain.</p>
+               <p class="muted">Upload PDF formula sheets, handwritten note photos, or type/dictate study &amp; Bible insights—100% offline.</p>
              </section>`
           : `<div class="comp-list">
                ${visible
-                 .map((n) => `
-                   <article class="comp-item">
-                     <div class="comp-item-title">${esc(n.title)}</div>
-                     <div class="comp-item-body">${esc(n.content)}</div>
-                     <div class="comp-item-meta">
-                       <span class="comp-tag">${esc(n.category || 'study')}</span>
-                       ${(n.tags || []).map((t) => `<span class="comp-tag" style="background:var(--surface-soft);color:var(--text-muted);">#${esc(t)}</span>`).join('')}
-                       <span>${esc((n.updatedAt || n.createdAt || '').slice(0, 10))}</span>
-                     </div>
-                     <div class="comp-actions">
-                       <button type="button" class="comp-mini-btn" data-vault-speak="${esc(n.id)}">🔊 Listen</button>
-                       <button type="button" class="comp-mini-btn" data-vault-edit="${esc(n.id)}">Edit</button>
-                       <button type="button" class="comp-mini-btn danger" data-vault-del="${esc(n.id)}">Delete</button>
-                     </div>
-                   </article>
-                 `)
+                 .map((n) => {
+                   const files = Array.isArray(n.files) ? n.files : [];
+                   const filesHtml = files.length
+                     ? `<div class="comp-file-chips">
+                          ${files
+                            .map((f, idx) => `
+                              <button type="button" class="comp-file-chip" data-vault-open-file="${esc(n.id)}" data-file-idx="${idx}">
+                                <span>${getFileIcon(f.name, f.mimeType)}</span>
+                                <span class="comp-file-chip-name">${esc(f.name)}</span>
+                                <span class="comp-file-chip-size">${formatFileSize(f.size)}</span>
+                              </button>
+                            `)
+                            .join('')}
+                        </div>`
+                     : '';
+                   return `
+                     <article class="comp-item">
+                       <div class="comp-item-title">${esc(n.title)}</div>
+                       ${n.content ? `<div class="comp-item-body">${esc(n.content)}</div>` : ''}
+                       ${filesHtml}
+                       <div class="comp-item-meta">
+                         <span class="comp-tag">${esc(n.category || 'study')}</span>
+                         ${files.length ? `<span class="comp-tag" style="background:#fef3c7;color:#92400e;">📎 ${files.length} file${files.length > 1 ? 's' : ''}</span>` : ''}
+                         ${(n.tags || []).map((t) => `<span class="comp-tag" style="background:var(--surface-soft);color:var(--text-muted);">#${esc(t)}</span>`).join('')}
+                         <span>${esc((n.updatedAt || n.createdAt || '').slice(0, 10))}</span>
+                       </div>
+                       <div class="comp-actions">
+                         ${n.content ? `<button type="button" class="comp-mini-btn" data-vault-speak="${esc(n.id)}">🔊 Listen</button>` : ''}
+                         ${files.length ? `<button type="button" class="comp-mini-btn primary" data-vault-open-file="${esc(n.id)}" data-file-idx="0">👁️ View File</button>` : ''}
+                         <button type="button" class="comp-mini-btn" data-vault-edit="${esc(n.id)}">Edit</button>
+                         <button type="button" class="comp-mini-btn danger" data-vault-del="${esc(n.id)}">Delete</button>
+                       </div>
+                     </article>
+                   `;
+                 })
                  .join('')}
              </div>`
       }
@@ -1068,18 +1613,17 @@
     });
 
     // Vault bindings
-    container.querySelector('#btn-cv-new')?.addEventListener('click', () => {
-      state.editingVaultId = null;
-      state.vaultDraft = { title: '', category: 'study', tags: '', content: '' };
-      state.showVaultForm = !state.showVaultForm;
-      ctx.rerender();
-    });
-
-    container.querySelector('#btn-cv-cancel')?.addEventListener('click', () => {
-      state.showVaultForm = false;
-      state.editingVaultId = null;
-      ctx.rerender();
-    });
+    const resetVaultDraft = () => {
+      state.vaultDraft = {
+        title: '',
+        category: 'study',
+        tags: '',
+        content: '',
+        existingFiles: [],
+        pendingFiles: [],
+        removedFileIds: []
+      };
+    };
 
     const syncVaultDraft = () => {
       const t = container.querySelector('#cv-title');
@@ -1091,6 +1635,102 @@
       if (g) state.vaultDraft.tags = g.value;
       if (b) state.vaultDraft.content = b.value;
     };
+
+    const attachPickedFilesToDraft = async (fileList) => {
+      const filesArr = Array.from(fileList || []);
+      if (!filesArr.length) return;
+      if (!Array.isArray(state.vaultDraft.pendingFiles)) state.vaultDraft.pendingFiles = [];
+      let importedTextFile = '';
+      for (const f of filesArr) {
+        state.vaultDraft.pendingFiles.push(f);
+        if (!state.vaultDraft.title.trim() && f.name) {
+          state.vaultDraft.title = titleFromFilename(f.name);
+        }
+        // Auto-import readable text/markdown notes if content box is still empty
+        if (!state.vaultDraft.content.trim() && isTextLikeFile(f.name, f.type) && f.size <= 160000) {
+          try {
+            const txt = await f.text();
+            if (txt && txt.trim()) {
+              state.vaultDraft.content = txt.trim().slice(0, 12000);
+              importedTextFile = f.name;
+            }
+          } catch (_) {}
+        }
+      }
+      ctx.rerender();
+      if (importedTextFile) {
+        ctx.showToast(`📝 Attached & imported text from ${importedTextFile}`);
+      } else {
+        ctx.showToast(`📎 Attached ${filesArr.length} file${filesArr.length > 1 ? 's' : ''} — tap Save to store offline!`);
+      }
+    };
+
+    container.querySelector('#btn-cv-new')?.addEventListener('click', () => {
+      state.editingVaultId = null;
+      resetVaultDraft();
+      state.showVaultForm = !state.showVaultForm;
+      ctx.rerender();
+    });
+
+    const quickUpBtn = container.querySelector('#btn-cv-quick-upload');
+    const quickUpInp = container.querySelector('#inp-cv-quick-files');
+    if (quickUpBtn && quickUpInp) {
+      quickUpBtn.addEventListener('click', () => quickUpInp.click());
+      quickUpInp.addEventListener('change', async () => {
+        if (!quickUpInp.files?.length) return;
+        state.editingVaultId = null;
+        resetVaultDraft();
+        state.showVaultForm = true;
+        await attachPickedFilesToDraft(quickUpInp.files);
+        quickUpInp.value = '';
+      });
+    }
+
+    container.querySelector('#btn-cv-cancel')?.addEventListener('click', () => {
+      state.showVaultForm = false;
+      state.editingVaultId = null;
+      resetVaultDraft();
+      ctx.rerender();
+    });
+
+    const pickFilesBtn = container.querySelector('#btn-cv-pick-files');
+    const pickFilesInp = container.querySelector('#inp-cv-files');
+    if (pickFilesBtn && pickFilesInp) {
+      pickFilesBtn.addEventListener('click', () => {
+        syncVaultDraft();
+        pickFilesInp.click();
+      });
+      pickFilesInp.addEventListener('change', async () => {
+        syncVaultDraft();
+        await attachPickedFilesToDraft(pickFilesInp.files);
+        pickFilesInp.value = '';
+      });
+    }
+
+    container.querySelectorAll('[data-cv-rm-existing]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncVaultDraft();
+        const idx = Number(btn.dataset.cvRmExisting);
+        const ex = Array.isArray(state.vaultDraft.existingFiles) ? state.vaultDraft.existingFiles : [];
+        const removed = ex.splice(idx, 1)[0];
+        if (removed?.id) {
+          if (!Array.isArray(state.vaultDraft.removedFileIds)) state.vaultDraft.removedFileIds = [];
+          state.vaultDraft.removedFileIds.push(removed.id);
+        }
+        ctx.rerender();
+      });
+    });
+
+    container.querySelectorAll('[data-cv-rm-pending]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncVaultDraft();
+        const idx = Number(btn.dataset.cvRmPending);
+        if (Array.isArray(state.vaultDraft.pendingFiles)) {
+          state.vaultDraft.pendingFiles.splice(idx, 1);
+        }
+        ctx.rerender();
+      });
+    });
 
     container.querySelector('#btn-cv-dictate')?.addEventListener('click', async (ev) => {
       syncVaultDraft();
@@ -1114,20 +1754,43 @@
       }
     });
 
-    container.querySelector('#comp-vault-form')?.addEventListener('submit', (e) => {
+    container.querySelector('#comp-vault-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       syncVaultDraft();
-      if (!state.vaultDraft.title.trim() && !state.vaultDraft.content.trim()) return;
+      const existingFiles = Array.isArray(state.vaultDraft.existingFiles) ? [...state.vaultDraft.existingFiles] : [];
+      const pendingFiles = Array.isArray(state.vaultDraft.pendingFiles) ? [...state.vaultDraft.pendingFiles] : [];
+      const removedIds = Array.isArray(state.vaultDraft.removedFileIds) ? [...state.vaultDraft.removedFileIds] : [];
+
+      if (!state.vaultDraft.title.trim() && !state.vaultDraft.content.trim() && existingFiles.length === 0 && pendingFiles.length === 0) {
+        ctx.showToast('Add a title, note content, or attach a file.');
+        return;
+      }
+
+      const savedNewMeta = [];
+      for (const f of pendingFiles) {
+        try {
+          const meta = await saveVaultFileBlob(f);
+          savedNewMeta.push(meta);
+        } catch (_) {
+          ctx.showToast(`Could not store ${f.name} in local storage.`);
+        }
+      }
+      for (const rmId of removedIds) {
+        await deleteVaultFileBlob(rmId);
+      }
+
       saveVaultNote({
         id: state.editingVaultId,
         title: state.vaultDraft.title,
         category: state.vaultDraft.category,
         tags: state.vaultDraft.tags,
-        content: state.vaultDraft.content
+        content: state.vaultDraft.content,
+        files: [...existingFiles, ...savedNewMeta]
       });
+
       state.showVaultForm = false;
       state.editingVaultId = null;
-      state.vaultDraft = { title: '', category: 'study', tags: '', content: '' };
+      resetVaultDraft();
       if (window.JonathanBrainBridge?.refreshSemanticIndex) {
         window.JonathanBrainBridge.refreshSemanticIndex(ctx);
       }
@@ -1150,6 +1813,14 @@
       ctx.rerender();
     });
 
+    container.querySelectorAll('[data-vault-open-file]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const note = listVault().find((x) => x.id === btn.dataset.vaultOpenFile);
+        const idx = Number(btn.dataset.fileIdx) || 0;
+        if (note) openVaultFileViewer(note, idx, ctx);
+      });
+    });
+
     container.querySelectorAll('[data-vault-speak]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const note = listVault().find((x) => x.id === btn.dataset.vaultSpeak);
@@ -1168,7 +1839,10 @@
           title: note.title || '',
           category: note.category || 'study',
           tags: (note.tags || []).join(', '),
-          content: note.content || ''
+          content: note.content || '',
+          existingFiles: Array.isArray(note.files) ? [...note.files] : [],
+          pendingFiles: [],
+          removedFileIds: []
         };
         state.showVaultForm = true;
         ctx.rerender();
@@ -1179,7 +1853,7 @@
       btn.addEventListener('click', () => {
         deleteVaultNote(btn.dataset.vaultDel);
         ctx.rerender();
-        ctx.showToast('Vault note deleted.');
+        ctx.showToast('Vault note & attachments deleted.');
       });
     });
   }
