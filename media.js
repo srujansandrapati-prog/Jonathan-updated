@@ -1,7 +1,14 @@
 /* ============================================================
-   JONATHAN — TASKS 1.5 & 1.6 (VERIFIED):
-   PERSISTENT BACKGROUND AUDIO ENGINE, LOCAL MEDIA LIBRARY,
+   JONATHAN — v3.5 PERSISTENT BACKGROUND AUDIO ENGINE, LOCAL MEDIA LIBRARY,
    SLOT ATTACHMENTS & FULL-SCREEN FOCUS MODE
+   v3.5 Fixes:
+   - Persistent background ticker + live top banner for Countdown & Pomodoro
+     even after exiting Focus Mode (#44)
+   - Re-entrancy lock + synchronous state transition on Pomodoro/Countdown
+     completion to prevent duplicate saved sessions (#45)
+   - Reuses a single shared AudioContext for focus chimes (no leak) (#46)
+   - Eliminates history.back()/popstate race condition when reopening Focus Mode (#47)
+   - Cleans up cached native ringtone file on Android when deleting a song
    ============================================================ */
 (function () {
   window.JonathanModules = window.JonathanModules || {};
@@ -139,6 +146,31 @@
       body.has-audio-dock .toast {
         bottom: 112px;
       }
+    }
+
+    /* Active Focus Countdown / Pomodoro Background Banner */
+    .focus-cd-banner {
+      background: linear-gradient(135deg, #172554, #1d4ed8);
+      color: #ffffff;
+      padding: 9px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 0.84rem;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+    }
+
+    .focus-cd-banner.is-break {
+      background: linear-gradient(135deg, #0c4a6e, #0284c7);
+    }
+
+    .focus-cd-banner-info {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      cursor: pointer;
     }
 
     /* Media Library & Cards */
@@ -885,7 +917,6 @@
       loopBtn.classList.toggle('active-loop', loopActive);
     }
 
-    // Sync inline song buttons inside Media Library or Slot Detail
     document.querySelectorAll('[data-song-row-id]').forEach((row) => {
       const id = row.dataset.songRowId;
       const isThis = Boolean(item && item.id === id);
@@ -902,7 +933,6 @@
       }
     });
 
-    // Sync Focus Mode audio controls
     if (isFocusOpen && focusState.overlayEl) {
       const fTitle = focusState.overlayEl.querySelector('[data-focus-audio-title]');
       const fToggle = focusState.overlayEl.querySelector('[data-focus-audio-toggle]');
@@ -1084,6 +1114,11 @@
      ============================================================ */
   const FOCUS_CD_KEY = 'jonathan_focus_countdown_v1';
 
+  let sharedFocusAudioCtx = null;
+  let focusCdHandling = false;
+  let focusCdBgTicker = null;
+  let ignoreNextPopstateCount = 0;
+
   const focusState = {
     isOpen: false,
     slotId: null,
@@ -1096,11 +1131,10 @@
     pushedHistory: false,
     wakeLock: null,
     tickHandle: null,
-    // Timer mode: 'stopwatch' | 'countdown' | 'pomodoro'
-    timerMode: 'stopwatch',
+    timerMode: 'stopwatch', // 'stopwatch' | 'countdown' | 'pomodoro'
     countdownMinutes: 25,
     pomoPreset: '25_5', // '25_5' | '50_10'
-    cdRunning: null // { mode, slotId, slotName, phase, cycle, durationSec, startedAt, endsAt }
+    cdRunning: null
   };
 
   function readFocusCd() {
@@ -1119,13 +1153,15 @@
       if (!obj) localStorage.removeItem(FOCUS_CD_KEY);
       else localStorage.setItem(FOCUS_CD_KEY, JSON.stringify(obj));
     } catch (_) {}
+    ensureFocusCdBackgroundTicker();
   }
 
   function getSlotDurationMinutes(slot) {
     if (!slot || !slot.startTime || !slot.endTime) return 25;
     const [sh, sm] = slot.startTime.split(':').map(Number);
     const [eh, em] = slot.endTime.split(':').map(Number);
-    const diff = (eh * 60 + em) - (sh * 60 + sm);
+    let diff = (eh * 60 + em) - (sh * 60 + sm);
+    if (diff <= 0) diff += 1440;
     return diff >= 5 && diff <= 240 ? diff : 25;
   }
 
@@ -1133,7 +1169,11 @@
     try {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (!AudioCtx) return;
-      const ac = new AudioCtx();
+      if (!sharedFocusAudioCtx) sharedFocusAudioCtx = new AudioCtx();
+      if (sharedFocusAudioCtx.state === 'suspended') {
+        sharedFocusAudioCtx.resume().catch(() => {});
+      }
+      const ac = sharedFocusAudioCtx;
       const now = ac.currentTime;
       [523.25, 659.25, 783.99, 1046.5].forEach((freq, i) => {
         const osc = ac.createOscillator();
@@ -1173,61 +1213,147 @@
   }
 
   async function handleFocusCdFinished(cd) {
-    if (!cd) return;
+    if (!cd || focusCdHandling) return;
+    focusCdHandling = true;
     const ctx = focusState.ctx || latestCtx;
     const userName = window.JonathanModules?.voice?.getDisplayName
       ? window.JonathanModules.voice.getDisplayName()
       : 'friend';
 
-    playSoftFocusChime();
+    try {
+      playSoftFocusChime();
+      const finishedAt = Date.now();
 
-    if (cd.mode === 'pomodoro') {
-      if (cd.phase === 'focus') {
-        await saveFocusSessionRecord(cd.slotId, cd.slotName, cd.startedAt, Date.now());
-        const breakMins = cd.pomoPreset === '50_10' ? 10 : 5;
-        const now = Date.now();
-        writeFocusCd({
-          ...cd,
-          phase: 'break',
-          durationSec: breakMins * 60,
-          startedAt: now,
-          endsAt: now + breakMins * 60 * 1000
-        });
-        if (ctx) ctx.showToast(`Focus block #${cd.cycle} saved! ${breakMins}m break started.`);
-        if (window.JonathanModules?.voice?.speakWarm) {
-          window.JonathanModules.voice.speakWarm(
-            `Great job, ${userName}! Focus block complete. Take a ${breakMins} minute break.`
-          );
+      if (cd.mode === 'pomodoro') {
+        if (cd.phase === 'focus') {
+          // Transition state SYNCHRONOUSLY before awaiting DB save so tickers never double-fire
+          const breakMins = cd.pomoPreset === '50_10' ? 10 : 5;
+          writeFocusCd({
+            ...cd,
+            phase: 'break',
+            durationSec: breakMins * 60,
+            startedAt: finishedAt,
+            endsAt: finishedAt + breakMins * 60 * 1000
+          });
+          await saveFocusSessionRecord(cd.slotId, cd.slotName, cd.startedAt, finishedAt);
+          if (ctx) ctx.showToast(`Focus block #${cd.cycle} saved! ${breakMins}m break started.`);
+          if (window.JonathanModules?.voice?.speakWarm) {
+            window.JonathanModules.voice.speakWarm(
+              `Great job, ${userName}! Focus block complete. Take a ${breakMins} minute break.`
+            );
+          }
+        } else {
+          const focusMins = cd.pomoPreset === '50_10' ? 50 : 25;
+          const nextCycle = (cd.cycle || 1) + 1;
+          writeFocusCd({
+            ...cd,
+            phase: 'focus',
+            cycle: nextCycle,
+            durationSec: focusMins * 60,
+            startedAt: finishedAt,
+            endsAt: finishedAt + focusMins * 60 * 1000
+          });
+          if (ctx?.rerender) ctx.rerender();
+          if (ctx) ctx.showToast(`Break over! Focus block #${nextCycle} started.`);
+          if (window.JonathanModules?.voice?.speakWarm) {
+            window.JonathanModules.voice.speakWarm(
+              `Break is over, ${userName}. Let us start the next focus block.`
+            );
+          }
         }
       } else {
-        const focusMins = cd.pomoPreset === '50_10' ? 50 : 25;
-        const now = Date.now();
-        writeFocusCd({
-          ...cd,
-          phase: 'focus',
-          cycle: (cd.cycle || 1) + 1,
-          durationSec: focusMins * 60,
-          startedAt: now,
-          endsAt: now + focusMins * 60 * 1000
-        });
-        if (ctx) ctx.showToast(`Break over! Focus block #${(cd.cycle || 1) + 1} started.`);
+        // Clear SYNCHRONOUSLY before awaiting DB save
+        writeFocusCd(null);
+        await saveFocusSessionRecord(cd.slotId, cd.slotName, cd.startedAt, finishedAt);
+        if (ctx) ctx.showToast(`Countdown finished & saved (${cd.slotName})!`);
         if (window.JonathanModules?.voice?.speakWarm) {
           window.JonathanModules.voice.speakWarm(
-            `Break is over, ${userName}. Let us start the next focus block.`
+            `Well done, ${userName}! Your focus session for ${cd.slotName} is complete.`
           );
         }
       }
-    } else {
-      writeFocusCd(null);
-      await saveFocusSessionRecord(cd.slotId, cd.slotName, cd.startedAt, Date.now());
-      if (ctx) ctx.showToast(`Countdown finished & saved (${cd.slotName})!`);
-      if (window.JonathanModules?.voice?.speakWarm) {
-        window.JonathanModules.voice.speakWarm(
-          `Well done, ${userName}! Your focus session for ${cd.slotName} is complete.`
-        );
-      }
+      if (focusState.isOpen) updateFocusTimerCard();
+    } finally {
+      focusCdHandling = false;
     }
-    updateFocusTimerCard();
+  }
+
+  /* Persistent background ticker so Countdown & Pomodoro keep running even outside Focus Mode */
+  function ensureFocusCdBackgroundTicker() {
+    const cd = readFocusCd();
+    if (!cd) {
+      if (focusCdBgTicker) {
+        clearInterval(focusCdBgTicker);
+        focusCdBgTicker = null;
+      }
+      return;
+    }
+    if (focusCdBgTicker) return;
+    focusCdBgTicker = setInterval(() => {
+      const activeCd = readFocusCd();
+      if (!activeCd) {
+        clearInterval(focusCdBgTicker);
+        focusCdBgTicker = null;
+        return;
+      }
+      const remMs = activeCd.endsAt - Date.now();
+      const clockText = remMs <= 0 ? '00:00:00' : formatHhMmSs(Math.ceil(remMs / 1000));
+      document.querySelectorAll('[data-focus-cd-live-clock]').forEach((el) => {
+        el.textContent = clockText;
+      });
+      if (remMs <= 0) {
+        handleFocusCdFinished(activeCd);
+      }
+    }, 500);
+  }
+
+  function renderCountdownBanner(ctx) {
+    injectStyles();
+    const cd = readFocusCd();
+    if (!cd) return '';
+    const remSec = Math.max(0, Math.ceil((cd.endsAt - Date.now()) / 1000));
+    const isBreak = cd.mode === 'pomodoro' && cd.phase === 'break';
+    const label = cd.mode === 'pomodoro'
+      ? (isBreak ? `☕ Break #${cd.cycle || 1} • ${cd.slotName}` : `🍅 Focus #${cd.cycle || 1} • ${cd.slotName}`)
+      : `⏳ ${cd.slotName}`;
+
+    return `
+      <div class="focus-cd-banner ${isBreak ? 'is-break' : ''}">
+        <div class="focus-cd-banner-info" data-cd-banner-open="${ctx.escapeHtml(cd.slotId)}" title="Tap to open Focus Mode">
+          <span class="timer-pulse-dot" style="${isBreak ? 'background:#38bdf8;' : ''}"></span>
+          <span class="timer-live-name">${ctx.escapeHtml(label)}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+          <span class="timer-live-clock" data-focus-cd-live-clock>${formatHhMmSs(remSec)}</span>
+          <button type="button" class="timer-banner-focus" data-cd-banner-open="${ctx.escapeHtml(cd.slotId)}">🎯 Focus</button>
+          <button type="button" class="timer-banner-stop" data-cd-banner-stop>Stop</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindCountdownBanner(rootEl, ctx) {
+    latestCtx = ctx || latestCtx;
+    rootEl.querySelectorAll('[data-cd-banner-open]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const sid = el.dataset.cdBannerOpen;
+        if (sid) openFocusMode(sid, ctx);
+      });
+    });
+    const stopBtn = rootEl.querySelector('[data-cd-banner-stop]');
+    if (stopBtn) {
+      stopBtn.addEventListener('click', async () => {
+        const activeCd = readFocusCd();
+        writeFocusCd(null);
+        if (activeCd && activeCd.phase === 'focus') {
+          await saveFocusSessionRecord(activeCd.slotId, activeCd.slotName, activeCd.startedAt, Date.now());
+          ctx.showToast('Focus session saved to history!');
+        } else {
+          ctx.rerender();
+          ctx.showToast('Focus countdown stopped.');
+        }
+      });
+    }
   }
 
   function readActiveTimer() {
@@ -1263,13 +1389,21 @@
   }
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && focusState.isOpen) {
-      requestWakeLock();
+    if (document.visibilityState === 'visible') {
+      if (focusState.isOpen) requestWakeLock();
+      const cd = readFocusCd();
+      if (cd && cd.endsAt <= Date.now()) {
+        handleFocusCdFinished(cd);
+      }
     }
   });
 
-  // Pressing Android's Back button closes Focus Mode cleanly instead of leaving the app
+  // Pressing Android's Back button closes Focus Mode cleanly without racing against programmatic history.back()
   window.addEventListener('popstate', () => {
+    if (ignoreNextPopstateCount > 0) {
+      ignoreNextPopstateCount -= 1;
+      return;
+    }
     if (focusState.isOpen) {
       focusState.pushedHistory = false;
       closeFocusMode(true);
@@ -1446,9 +1580,9 @@
             isRunning
               ? isPomo
                 ? isBreak
-                  ? `☕ Short Break (Cycle #${cd.cycle}) • Stretch &amp; drink water`
-                  : `🍅 Focus Block #${cd.cycle} running • Auto-saves when done`
-                : '⏳ Countdown running • Gentle chime &amp; auto-save at zero'
+                  ? `☕ Short Break (Cycle #${cd.cycle}) • Continues in background if you exit`
+                  : `🍅 Focus Block #${cd.cycle} running • Auto-saves even if you exit Focus Mode`
+                : '⏳ Countdown running • Auto-chimes &amp; saves even if you exit Focus Mode'
               : isPomo
               ? 'Structured focus &amp; break cycles with gentle chime'
               : `Auto-chime &amp; save after ${defaultMins} minutes`
@@ -1498,6 +1632,7 @@
             endsAt: now + mins * 60 * 1000
           });
           updateFocusTimerCard();
+          if (ctx?.rerender) ctx.rerender();
           ctx.showToast(isPomo ? `Pomodoro started (${mins}m focus)!` : `${mins}m countdown started!`);
         });
       }
@@ -1510,6 +1645,8 @@
           if (activeCd && activeCd.phase === 'focus') {
             await saveFocusSessionRecord(activeCd.slotId, activeCd.slotName, activeCd.startedAt, Date.now());
             ctx.showToast('Focus session saved to history!');
+          } else if (ctx?.rerender) {
+            ctx.rerender();
           }
           updateFocusTimerCard();
         });
@@ -1520,6 +1657,7 @@
         cdCancel.addEventListener('click', () => {
           writeFocusCd(null);
           updateFocusTimerCard();
+          if (ctx?.rerender) ctx.rerender();
           ctx.showToast('Timer reset.');
         });
       }
@@ -1899,10 +2037,13 @@
 
     if (!fromPopState && focusState.pushedHistory) {
       focusState.pushedHistory = false;
-      try { history.back(); } catch (_) {}
+      ignoreNextPopstateCount += 1;
+      try { history.back(); } catch (_) { ignoreNextPopstateCount = Math.max(0, ignoreNextPopstateCount - 1); }
     }
 
+    ensureFocusCdBackgroundTicker();
     syncAllAudioUIs();
+    if (latestCtx?.rerender) latestCtx.rerender();
   }
 
   /* ============================================================
@@ -1933,7 +2074,6 @@
       return `<video class="media-preview-video" src="${url}" controls playsinline preload="metadata"></video>`;
     }
 
-    // Songs play through the persistent background audio engine
     const isCurrent = Boolean(audioState.currentItem && audioState.currentItem.id === item.id);
     const isPlaying = isCurrent && audioState.isPlaying;
     return `
@@ -2191,8 +2331,12 @@
       ensureAudioDock();
       state.items = await ctx.db.getAll(ctx.STORES.MEDIA_LIBRARY);
       state.attachments = await ctx.db.getAll(ctx.STORES.SLOT_ATTACHMENTS);
+      ensureFocusCdBackgroundTicker();
       syncAllAudioUIs();
     },
+
+    renderCountdownBanner,
+    bindCountdownBanner,
 
     renderLibrary(ctx) {
       latestCtx = ctx;
@@ -2258,7 +2402,6 @@
             const notes = (notesInput?.value || '').trim();
 
             try {
-              // Copy bytes into a standalone Blob so Android Chrome never loses file permissions after reload
               let storedBlob = state.pendingFile;
               if (state.pendingFile.size <= 50 * 1024 * 1024 && typeof state.pendingFile.arrayBuffer === 'function') {
                 const buf = await state.pendingFile.arrayBuffer();
@@ -2297,7 +2440,6 @@
         return;
       }
 
-      // Library List Mode
       const openAdd = () => {
         state.mode = 'add';
         state.pendingFile = null;
@@ -2342,6 +2484,9 @@
           JonathanAudio.stopIfPlaying(id);
           await ctx.db.delete(ctx.STORES.MEDIA_LIBRARY, id);
           revokeMediaUrl(id);
+          try {
+            window.Capacitor?.Plugins?.JonathanAlarm?.removeRingtoneFile?.({ id }).catch(() => {});
+          } catch (_) {}
           const links = await ctx.db.getByIndex(ctx.STORES.SLOT_ATTACHMENTS, 'by_media', id);
           for (const link of links) {
             await ctx.db.delete(ctx.STORES.SLOT_ATTACHMENTS, link.id);
