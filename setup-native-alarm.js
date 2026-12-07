@@ -1,22 +1,40 @@
 /* ============================================================
-   JONATHAN v3.4 — NATIVE ANDROID ALARM & FULL-SCREEN SLOT REMINDER INJECTOR
+   JONATHAN v3.5 — NATIVE ANDROID SETUP INJECTOR
    Run automatically by GitHub Actions after `npx cap sync android`.
    Injects:
-     1) JonathanAlarmService.java  (Looping Alarm / Ringtone Foreground Service + Full-Screen Intent)
+     1) JonathanAlarmService.java  (Looping Alarm / Slot Reminder Service + Full-Screen Intent)
      2) JonathanAlarmReceiver.java (Exact AlarmClock BroadcastReceiver)
-     3) JonathanAlarmPlugin.java   (Capacitor 8 bridge for Alarms & Full-Screen Slot Reminders)
-     4) MainActivity.java          (Lock-screen wake + plugin registration)
-     5) AndroidManifest.xml        (Permissions, Queries, Receiver, Service)
+     3) JonathanAlarmPlugin.java   (Capacitor 8 bridge for Alarms, Slot Reminders & App Shortcuts)
+     4) MainActivity.java          (Lock-screen wake, Shortcut intent handler & plugin registration)
+     5) Custom Adaptive App Icon   (Navy-to-Royal-Blue J emblem vector, replaces default Capacitor icon)
+     6) Navy-Blue Splash Screen    (Android 12+ Theme.SplashScreen + brand colors)
+     7) Home-Screen App Shortcuts  (Long-press icon: Talk, Voice Diary, Daily Summary, Alarms)
+     8) AndroidManifest.xml        (Permissions, Queries, Receiver, Service, Shortcuts metadata)
    ============================================================ */
 const fs = require('fs');
 const path = require('path');
 
-const PKG_DIR = path.join('android', 'app', 'src', 'main', 'java', 'com', 'srujan', 'jonathan');
 const MANIFEST_PATH = path.join('android', 'app', 'src', 'main', 'AndroidManifest.xml');
+const GRADLE_PATH = path.join('android', 'app', 'build.gradle');
+const RES_DIR = path.join('android', 'app', 'src', 'main', 'res');
 
+// Detect actual Android applicationId / package from build.gradle (fallback: com.srujan.jonathan)
+let APP_ID = 'com.srujan.jonathan';
+try {
+  if (fs.existsSync(GRADLE_PATH)) {
+    const gradleText = fs.readFileSync(GRADLE_PATH, 'utf8');
+    const m = gradleText.match(/applicationId\s+["']([^"']+)["']/);
+    if (m && m[1]) APP_ID = m[1].trim();
+  }
+} catch (_) {}
+
+const PKG_DIR = path.join('android', 'app', 'src', 'main', 'java', ...APP_ID.split('.'));
 fs.mkdirSync(PKG_DIR, { recursive: true });
 
-const alarmServiceJava = `package com.srujan.jonathan;
+/* ============================================================
+   1. JAVA NATIVE ALARM, FULL-SCREEN SLOT & SHORTCUT CLASSES
+   ============================================================ */
+const alarmServiceJava = `package ${APP_ID};
 
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -256,7 +274,7 @@ public class JonathanAlarmService extends Service {
 }
 `;
 
-const alarmReceiverJava = `package com.srujan.jonathan;
+const alarmReceiverJava = `package ${APP_ID};
 
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -302,7 +320,7 @@ public class JonathanAlarmReceiver extends BroadcastReceiver {
 }
 `;
 
-const alarmPluginJava = `package com.srujan.jonathan;
+const alarmPluginJava = `package ${APP_ID};
 
 import android.app.AlarmManager;
 import android.app.NotificationManager;
@@ -322,6 +340,7 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 public class JonathanAlarmPlugin extends Plugin {
     private static JonathanAlarmPlugin activeInstance;
     private static JSObject pendingAlarm = null;
+    private static String pendingShortcutAction = null;
 
     @Override
     public void load() {
@@ -356,19 +375,47 @@ public class JonathanAlarmPlugin extends Plugin {
         }
     }
 
-    public static void handleAlarmIntent(Intent intent) {
-        if (intent == null || !intent.getBooleanExtra("jonathan_alarm_trigger", false)) return;
-        setPendingAlarm(
-            intent.getStringExtra("alarm_mode"),
-            intent.getStringExtra("alarm_id"),
-            intent.getStringExtra("alarm_label"),
-            intent.getStringExtra("alarm_challenge"),
-            intent.getStringExtra("alarm_difficulty"),
-            intent.getStringExtra("alarm_ringtone"),
-            intent.getStringExtra("slot_notes"),
-            intent.getStringExtra("slot_time"),
-            intent.getStringExtra("sound_type")
-        );
+    public static void setPendingShortcut(String action) {
+        if (action == null || action.isEmpty()) return;
+        pendingShortcutAction = action;
+        if (activeInstance != null) {
+            JSObject obj = new JSObject();
+            obj.put("action", action);
+            activeInstance.notifyListeners("shortcutTriggered", obj, true);
+        }
+    }
+
+    public static void handleIncomingIntent(Intent intent) {
+        if (intent == null) return;
+        if (intent.getBooleanExtra("jonathan_alarm_trigger", false)) {
+            setPendingAlarm(
+                intent.getStringExtra("alarm_mode"),
+                intent.getStringExtra("alarm_id"),
+                intent.getStringExtra("alarm_label"),
+                intent.getStringExtra("alarm_challenge"),
+                intent.getStringExtra("alarm_difficulty"),
+                intent.getStringExtra("alarm_ringtone"),
+                intent.getStringExtra("slot_notes"),
+                intent.getStringExtra("slot_time"),
+                intent.getStringExtra("sound_type")
+            );
+            return;
+        }
+        Uri data = intent.getData();
+        if (data != null && "jonathan".equals(data.getScheme()) && "shortcut".equals(data.getHost())) {
+            String pathSeg = data.getLastPathSegment();
+            if (pathSeg != null && !pathSeg.isEmpty()) {
+                setPendingShortcut(pathSeg);
+            }
+        }
+    }
+
+    @PluginMethod
+    public void consumeLaunchShortcut(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("action", pendingShortcutAction != null ? pendingShortcutAction : "");
+        pendingShortcutAction = null;
+        call.resolve(ret);
     }
 
     @PluginMethod
@@ -514,7 +561,7 @@ public class JonathanAlarmPlugin extends Plugin {
 }
 `;
 
-const mainActivityJava = `package com.srujan.jonathan;
+const mainActivityJava = `package ${APP_ID};
 
 import android.content.Intent;
 import android.os.Build;
@@ -538,14 +585,14 @@ public class MainActivity extends BridgeActivity {
             );
         }
 
-        JonathanAlarmPlugin.handleAlarmIntent(getIntent());
+        JonathanAlarmPlugin.handleIncomingIntent(getIntent());
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        JonathanAlarmPlugin.handleAlarmIntent(intent);
+        JonathanAlarmPlugin.handleIncomingIntent(intent);
     }
 }
 `;
@@ -555,6 +602,189 @@ fs.writeFileSync(path.join(PKG_DIR, 'JonathanAlarmReceiver.java'), alarmReceiver
 fs.writeFileSync(path.join(PKG_DIR, 'JonathanAlarmPlugin.java'), alarmPluginJava, 'utf8');
 fs.writeFileSync(path.join(PKG_DIR, 'MainActivity.java'), mainActivityJava, 'utf8');
 
+/* ============================================================
+   2. CUSTOM ADAPTIVE APP ICON (NAVY-TO-ROYAL-BLUE "J" EMBLEM)
+   ============================================================ */
+const drawableDir = path.join(RES_DIR, 'drawable');
+const mipmapV26Dir = path.join(RES_DIR, 'mipmap-anydpi-v26');
+const valuesDir = path.join(RES_DIR, 'values');
+const valuesV31Dir = path.join(RES_DIR, 'values-v31');
+const xmlDir = path.join(RES_DIR, 'xml');
+
+[drawableDir, mipmapV26Dir, valuesDir, valuesV31Dir, xmlDir].forEach((d) => fs.mkdirSync(d, { recursive: true }));
+
+const iconBgXml = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <gradient
+        android:type="linear"
+        android:angle="135"
+        android:startColor="#172554"
+        android:centerColor="#1E3A8A"
+        android:endColor="#2563EB" />
+</shape>
+`;
+
+const iconFgXml = `<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle luminous ring inside adaptive safe zone -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#33FFFFFF"
+        android:strokeWidth="2.2"
+        android:pathData="M54,23 A31,31 0 1,1 53.99,23 Z" />
+    <!-- Bold clean "J" lettermark -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M57,33 L67,33 L67,61 C67,71.5 60.2,77 49.5,77 C41.5,77 35.8,73.2 33.5,66.8 L42.4,63.2 C43.8,66.6 46.2,68.2 49.6,68.2 C54.5,68.2 57,65.5 57,60.2 L57,33 Z" />
+    <!-- Warm golden four-point spark accent -->
+    <path
+        android:fillColor="#FACC15"
+        android:pathData="M71,28 L73.1,33.9 L79,36 L73.1,38.1 L71,44 L68.9,38.1 L63,36 L68.9,33.9 Z" />
+</vector>
+`;
+
+const adaptiveIconXml = `<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/jonathan_icon_bg" />
+    <foreground android:drawable="@drawable/jonathan_icon_fg" />
+</adaptive-icon>
+`;
+
+fs.writeFileSync(path.join(drawableDir, 'jonathan_icon_bg.xml'), iconBgXml, 'utf8');
+fs.writeFileSync(path.join(drawableDir, 'jonathan_icon_fg.xml'), iconFgXml, 'utf8');
+fs.writeFileSync(path.join(mipmapV26Dir, 'ic_launcher.xml'), adaptiveIconXml, 'utf8');
+fs.writeFileSync(path.join(mipmapV26Dir, 'ic_launcher_round.xml'), adaptiveIconXml, 'utf8');
+
+/* ============================================================
+   3. CLEAN NAVY-BLUE SPLASH SCREEN & THEME COLORS
+   ============================================================ */
+const colorsXml = `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="colorPrimary">#1E3A8A</color>
+    <color name="colorPrimaryDark">#172554</color>
+    <color name="colorAccent">#2563EB</color>
+</resources>
+`;
+fs.writeFileSync(path.join(valuesDir, 'colors.xml'), colorsXml, 'utf8');
+
+const splashDrawableXml = `<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@drawable/jonathan_icon_bg" />
+    <item
+        android:width="144dp"
+        android:height="144dp"
+        android:gravity="center"
+        android:drawable="@drawable/jonathan_icon_fg" />
+</layer-list>
+`;
+fs.writeFileSync(path.join(drawableDir, 'jonathan_splash.xml'), splashDrawableXml, 'utf8');
+
+const stylesPath = path.join(valuesDir, 'styles.xml');
+if (fs.existsSync(stylesPath)) {
+  let stXml = fs.readFileSync(stylesPath, 'utf8');
+  if (stXml.includes('AppTheme.NoActionBarLaunch')) {
+    stXml = stXml.replace(
+      /<style name="AppTheme\.NoActionBarLaunch"[\s\S]*?<\/style>/,
+      `<style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
+        <item name="android:background">@drawable/jonathan_splash</item>
+        <item name="windowSplashScreenBackground">#1E3A8A</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/jonathan_icon_fg</item>
+        <item name="postSplashScreenTheme">@style/AppTheme.NoActionBar</item>
+    </style>`
+    );
+    fs.writeFileSync(stylesPath, stXml, 'utf8');
+  }
+}
+
+const stylesV31Xml = `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
+        <item name="android:windowSplashScreenBackground">#1E3A8A</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/jonathan_icon_fg</item>
+        <item name="postSplashScreenTheme">@style/AppTheme.NoActionBar</item>
+    </style>
+</resources>
+`;
+fs.writeFileSync(path.join(valuesV31Dir, 'styles.xml'), stylesV31Xml, 'utf8');
+
+/* ============================================================
+   4. ANDROID LONG-PRESS APP SHORTCUTS (4 INSTANT ACTIONS)
+   ============================================================ */
+const shortcutStringsXml = `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shortcut_talk_short">Talk</string>
+    <string name="shortcut_talk_long">Talk to Jonathan</string>
+    <string name="shortcut_diary_short">Voice Diary</string>
+    <string name="shortcut_diary_long">Dictate Voice Diary</string>
+    <string name="shortcut_summary_short">Summary</string>
+    <string name="shortcut_summary_long">Daily Summary</string>
+    <string name="shortcut_alarms_short">Alarms</string>
+    <string name="shortcut_alarms_long">Wake-Up Alarms</string>
+</resources>
+`;
+fs.writeFileSync(path.join(valuesDir, 'jonathan_shortcuts.xml'), shortcutStringsXml, 'utf8');
+
+const shortcutsXml = `<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="jonathan_talk"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_round"
+        android:shortcutShortLabel="@string/shortcut_talk_short"
+        android:shortcutLongLabel="@string/shortcut_talk_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="${APP_ID}"
+            android:targetClass="${APP_ID}.MainActivity"
+            android:data="jonathan://shortcut/talk" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="jonathan_voice_diary"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_round"
+        android:shortcutShortLabel="@string/shortcut_diary_short"
+        android:shortcutLongLabel="@string/shortcut_diary_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="${APP_ID}"
+            android:targetClass="${APP_ID}.MainActivity"
+            android:data="jonathan://shortcut/voice_diary" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="jonathan_summary"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_round"
+        android:shortcutShortLabel="@string/shortcut_summary_short"
+        android:shortcutLongLabel="@string/shortcut_summary_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="${APP_ID}"
+            android:targetClass="${APP_ID}.MainActivity"
+            android:data="jonathan://shortcut/summary" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="jonathan_alarms"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_round"
+        android:shortcutShortLabel="@string/shortcut_alarms_short"
+        android:shortcutLongLabel="@string/shortcut_alarms_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="${APP_ID}"
+            android:targetClass="${APP_ID}.MainActivity"
+            android:data="jonathan://shortcut/alarms" />
+    </shortcut>
+</shortcuts>
+`;
+fs.writeFileSync(path.join(xmlDir, 'shortcuts.xml'), shortcutsXml, 'utf8');
+
+/* ============================================================
+   5. ANDROIDMANIFEST.XML PERMISSIONS, COMPONENTS & SHORTCUTS META-DATA
+   ============================================================ */
 let xml = fs.readFileSync(MANIFEST_PATH, 'utf8');
 
 const perms = [
@@ -573,6 +803,13 @@ for (const perm of perms) {
   if (!xml.includes(perm)) {
     xml = xml.replace('<application', `    <uses-permission android:name="${perm}" />\n    <application`);
   }
+}
+
+if (!xml.includes('android.app.shortcuts')) {
+  xml = xml.replace(
+    '</activity>',
+    `            <meta-data\n                android:name="android.app.shortcuts"\n                android:resource="@xml/shortcuts" />\n        </activity>`
+  );
 }
 
 const componentsBlock = `
@@ -600,4 +837,4 @@ if (!xml.includes('android.intent.action.TTS_SERVICE')) {
 }
 
 fs.writeFileSync(MANIFEST_PATH, xml, 'utf8');
-console.log('Successfully injected Jonathan v3.4 Native Alarm & Full-Screen Slot Reminder Engine.');
+console.log('Successfully injected Jonathan v3.5 Native Engine (Alarms, Slot Reminders, Icon, Splash Screen & 4 App Shortcuts) for', APP_ID);
