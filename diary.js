@@ -1,5 +1,11 @@
 /* ============================================================
-   JONATHAN — INTERACTIVE DIGITAL DIARY BOOK
+   JONATHAN — v3.5 INTERACTIVE DIGITAL DIARY BOOK
+   v3.5 Fixes:
+   - Reads legacy prayer/notes fields alongside canonical prayerNote/freeWriting/time (#21)
+   - Guards window keydown & resize listeners so they only fire when Diary Book is mounted (#51)
+   - Updates search match counter live while typing (#52)
+   - Preserves unsaved Write form draft when tapping Delete confirmation (#53)
+   - Exposes openDate(dateStr) for Smart Brain voice navigation
    ============================================================ */
 (function () {
   window.JonathanModules = window.JonathanModules || {};
@@ -932,6 +938,24 @@
     document.head.appendChild(style);
   }
 
+  /* ---------- Entry Normalization (handles legacy prayer/notes fields) ---------- */
+  function getEntryPrayer(e) {
+    return String(e?.prayerNote || e?.prayer || '').trim();
+  }
+
+  function getEntryFreeWriting(e) {
+    return String(e?.freeWriting || e?.notes || '').trim();
+  }
+
+  function getEntryTime(e) {
+    if (e?.time && e.time.includes(':')) return e.time;
+    if (e?.createdAt) {
+      const dt = new Date(e.createdAt);
+      if (!Number.isNaN(dt.getTime())) return toLocalTimeStr(dt);
+    }
+    return '';
+  }
+
   /* ---------- Preferences & Bookmarks Storage ---------- */
   function loadPrefs() {
     try {
@@ -989,7 +1013,6 @@
       const buffer = audioCtx.createBuffer(1, frameCount, sampleRate);
       const data = buffer.getChannelData(0);
 
-      // Soft pink-ish filtered noise for gentle paper brush
       let b0 = 0;
       let b1 = 0;
       let b2 = 0;
@@ -1115,7 +1138,6 @@
     return window.innerWidth >= 768;
   }
 
-  // Ensures every calendar date stays consistently on the left (even epoch day) or right (odd epoch day)
   function getSpreadDates(anchorDate) {
     const epoch = getEpochDay(anchorDate);
     if (epoch % 2 === 0) {
@@ -1156,7 +1178,7 @@
     const sorted = [...state.entries].sort((a, b) => {
       const cmp = (a.date || '').localeCompare(b.date || '');
       if (cmp !== 0) return cmp;
-      return (a.time || '').localeCompare(b.time || '');
+      return getEntryTime(a).localeCompare(getEntryTime(b));
     });
 
     for (const entry of sorted) {
@@ -1177,6 +1199,18 @@
       freeWriting: '',
       bookmarked: state.bookmarks.has(dateStr)
     };
+  }
+
+  function syncWriteDraftFromDom(container) {
+    if (!state.draft) state.draft = createDraft();
+    const g = (sel) => container.querySelector(sel);
+    if (g('#diary-date')) state.draft.date = g('#diary-date').value || toLocalDateStr();
+    if (g('#diary-time')) state.draft.time = g('#diary-time').value || toLocalTimeStr();
+    if (g('#diary-passage')) state.draft.passage = g('#diary-passage').value;
+    if (g('#diary-message')) state.draft.message = g('#diary-message').value;
+    if (g('#diary-prayer')) state.draft.prayerNote = g('#diary-prayer').value;
+    if (g('#diary-free-writing')) state.draft.freeWriting = g('#diary-free-writing').value;
+    if (g('#diary-bookmark-check')) state.draft.bookmarked = Boolean(g('#diary-bookmark-check').checked);
   }
 
   function setCurrentDate(dateStr) {
@@ -1241,10 +1275,13 @@
     } else {
       const blocks = dayEntries
         .map((e, idx) => {
+          const prayerText = getEntryPrayer(e);
+          const freeText = getEntryFreeWriting(e);
+          const timeText = getEntryTime(e);
           return `
             <div class="paper-entry-block">
               <div class="paper-entry-meta">
-                <span class="paper-entry-time">${formatShortTime(e.time) || 'Journal Entry'}</span>
+                <span class="paper-entry-time">${formatShortTime(timeText) || 'Journal Entry'}</span>
                 <button type="button" class="paper-mini-btn" data-diary-edit="${e.id}">Edit</button>
               </div>
               ${idx === 0 ? '<div class="paper-salutation">Dear Journal...</div>' : ''}
@@ -1256,15 +1293,15 @@
                   : ''
               }
               ${
-                e.prayerNote
+                prayerText
                   ? `<div class="paper-section-label">Prayer</div>
-                     <div class="paper-prayer-box">${escapeHtml(e.prayerNote)}</div>`
+                     <div class="paper-prayer-box">${escapeHtml(prayerText)}</div>`
                   : ''
               }
               ${
-                e.freeWriting
+                freeText
                   ? `<div class="paper-section-label">Notes</div>
-                     <div class="paper-text">${escapeHtml(e.freeWriting)}</div>`
+                     <div class="paper-text">${escapeHtml(freeText)}</div>`
                   : ''
               }
             </div>
@@ -1522,7 +1559,7 @@
             .map((ds) => {
               const dayEntries = state.entriesByDate.get(ds) || [];
               const first = dayEntries[0];
-              const snippetSource = first ? first.message || first.prayerNote || first.freeWriting || '' : '';
+              const snippetSource = first ? first.message || getEntryPrayer(first) || getEntryFreeWriting(first) || '' : '';
               const snippet = snippetSource.length > 140 ? snippetSource.slice(0, 140) + '…' : snippetSource;
               return `
                 <button type="button" class="search-result-card" data-open-date="${ds}">
@@ -1554,10 +1591,14 @@
     const q = state.searchQuery.trim().toLowerCase();
     const matches = q
       ? state.entries.filter((e) => {
-          const blob = `${e.passage || ''} ${e.message || ''} ${e.prayerNote || ''} ${e.freeWriting || ''} ${formatLongDate(e.date)}`.toLowerCase();
+          const blob = `${e.passage || ''} ${e.message || ''} ${getEntryPrayer(e)} ${getEntryFreeWriting(e)} ${formatLongDate(e.date)}`.toLowerCase();
           return blob.includes(q);
         })
       : [...state.entries].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+
+    const summaryText = q
+      ? `Found ${matches.length} matching ${matches.length === 1 ? 'entry' : 'entries'}. Tap any card to turn to that day.`
+      : `Showing all ${matches.length} entries (newest first).`;
 
     const resultsHtml =
       matches.length === 0
@@ -1568,7 +1609,7 @@
            </section>`
         : matches
             .map((e) => {
-              const previewSource = e.message || e.freeWriting || e.prayerNote || '';
+              const previewSource = e.message || getEntryFreeWriting(e) || getEntryPrayer(e) || '';
               const previewText = previewSource.length > 160 ? previewSource.slice(0, 160) + '…' : previewSource;
               return `
                 <button type="button" class="search-result-card" data-open-date="${e.date}">
@@ -1594,8 +1635,8 @@
           placeholder='Try "grace", "Psalms", "grateful"...'
           value="${ctx.escapeHtml(state.searchQuery)}"
         />
-        <div class="muted" style="font-size:0.78rem;margin-top:6px;">
-          ${q ? `Found ${matches.length} matching ${matches.length === 1 ? 'entry' : 'entries'}. Tap any card to turn to that day.` : `Showing all ${matches.length} entries (newest first).`}
+        <div id="diary-search-count" class="muted" style="font-size:0.78rem;margin-top:6px;">
+          ${summaryText}
         </div>
       </section>
       <div id="diary-search-results">${resultsHtml}</div>
@@ -1837,12 +1878,13 @@
       openCoverBtn.addEventListener('click', () => animateFlip('next'));
     }
 
-    // Keyboard navigation on desktop
+    // Keyboard navigation on desktop — ONLY when the Diary Book stage is actually mounted!
     if (state._keydownHandler) {
       window.removeEventListener('keydown', state._keydownHandler);
     }
     state._keydownHandler = (e) => {
       if (state.subView !== 'book') return;
+      if (!document.getElementById('diary-book-stage')) return;
       if (e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
       if (e.key === 'ArrowRight') animateFlip('next');
       else if (e.key === 'ArrowLeft') animateFlip('prev');
@@ -1879,7 +1921,7 @@
 
       if (!dragActive) {
         if (Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > 10) {
-          pointerId = null; // allow vertical scrolling inside page
+          pointerId = null;
           return;
         }
         if (Math.abs(dx) < 12) return;
@@ -1915,7 +1957,6 @@
       if (pointerId !== e.pointerId) return;
       pointerId = null;
 
-      // Tap outer left/right page edge to flip
       if (!dragActive) {
         const dx = Math.abs(e.clientX - startX);
         const dy = Math.abs(e.clientY - startY);
@@ -1969,7 +2010,15 @@
     async load(ctx) {
       injectStyles();
       state.entries = await ctx.db.getAll(ctx.STORES.DIARY_ENTRIES);
+      state.bookmarks = loadBookmarks();
       indexEntries();
+    },
+
+    openDate(dateStr) {
+      if (!dateStr) return;
+      state.showingCover = false;
+      state.subView = 'book';
+      setCurrentDate(String(dateStr).slice(0, 10));
     },
 
     openWriteForm(dateStr = state.currentDate || toLocalDateStr()) {
@@ -2003,12 +2052,17 @@
     },
 
     bindEvents(container, ctx) {
-      // Responsive switch between single-page mobile and two-page desktop spread
+      // Responsive switch between single-page mobile and two-page desktop spread (guarded when Diary is mounted)
       if (state._resizeHandler) {
         window.removeEventListener('resize', state._resizeHandler);
       }
       state._resizeHandler = () => {
-        if (state.subView === 'book' && !state.showingCover && isSpreadMode() !== state._lastSpreadMode) {
+        if (
+          state.subView === 'book' &&
+          !state.showingCover &&
+          document.getElementById('diary-book-stage') &&
+          isSpreadMode() !== state._lastSpreadMode
+        ) {
           ctx.rerender();
         }
       };
@@ -2105,11 +2159,11 @@
             state.confirmDelete = false;
             state.draft = {
               date: entry.date,
-              time: entry.time || toLocalTimeStr(),
+              time: getEntryTime(entry) || toLocalTimeStr(),
               passage: entry.passage || '',
               message: entry.message || '',
-              prayerNote: entry.prayerNote || '',
-              freeWriting: entry.freeWriting || '',
+              prayerNote: getEntryPrayer(entry),
+              freeWriting: getEntryFreeWriting(entry),
               bookmarked: state.bookmarks.has(entry.date)
             };
             state.subView = 'write';
@@ -2184,7 +2238,7 @@
         });
       }
 
-      // Search events
+      // Search events (updates both match counter & results live)
       if (state.subView === 'search') {
         const bindSearchCards = (root) => {
           root.querySelectorAll('[data-open-date]').forEach((card) => {
@@ -2202,11 +2256,15 @@
           input.addEventListener('input', () => {
             state.searchQuery = input.value;
             const resultsEl = container.querySelector('#diary-search-results');
-            if (!resultsEl) return;
+            const countEl = container.querySelector('#diary-search-count');
             const temp = document.createElement('div');
             temp.innerHTML = renderSearchView(ctx);
+            const freshCount = temp.querySelector('#diary-search-count');
             const freshResults = temp.querySelector('#diary-search-results');
-            if (freshResults) {
+            if (countEl && freshCount) {
+              countEl.innerHTML = freshCount.innerHTML;
+            }
+            if (resultsEl && freshResults) {
               resultsEl.innerHTML = freshResults.innerHTML;
               bindSearchCards(resultsEl);
             }
@@ -2230,6 +2288,7 @@
         const delBtn = container.querySelector('#diary-delete-btn');
         if (delBtn) {
           delBtn.addEventListener('click', () => {
+            syncWriteDraftFromDom(container);
             state.confirmDelete = true;
             ctx.rerender();
           });
