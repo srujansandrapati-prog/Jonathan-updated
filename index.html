@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#1e3a8a" />
   <title>Jonathan — Daily Companion</title>
-  <link rel="icon" type="image/png" href="./icon-192.png" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%23172554'/%3E%3Cstop offset='100%25' stop-color='%232563eb'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='url(%23g)'/%3E%3Ctext x='32' y='44' text-anchor='middle' font-family='system-ui,sans-serif' font-size='36' font-weight='800' fill='%23ffffff'%3EJ%3C/text%3E%3C/svg%3E" />
   <style>
     :root {
       --bg: #f8fafc;
@@ -166,7 +166,7 @@
       width: 100%;
       max-width: 860px;
       margin: 0 auto;
-      padding: 18px 16px calc(var(--nav-height) + 28px + env(safe-area-inset-bottom));
+      padding: 18px 16px calc(var(--nav-height) + 92px + env(safe-area-inset-bottom));
     }
 
     .bottom-nav {
@@ -597,15 +597,7 @@
 
     .toast.visible { opacity: 1; }
 
-    @media (min-width: 768px) {
-      .sidebar-toggle { display: inline-flex; }
-      .sidebar { display: flex; }
-      .bottom-nav { display: none; }
-      .main-content { padding: 24px 28px 40px; }
-      .toast { bottom: 24px; }
-    }
-
-    /* Smart Brain v3.0 Modal & Quick-Reply Chips */
+    /* Smart Brain Modal & Quick-Reply Chips */
     .brain-fab-btn {
       width: 36px;
       height: 36px;
@@ -702,6 +694,10 @@
       border-top: 1px solid var(--border);
     }
 
+    .brain-quick-row:empty {
+      display: none;
+    }
+
     .brain-quick-chip {
       padding: 6px 11px;
       border-radius: 999px;
@@ -720,7 +716,7 @@
       border-top: 1px solid var(--border);
     }
 
-    /* v3.3 Floating AI Voice Orb */
+    /* Floating AI Voice Orb */
     .jonathan-floating-orb {
       position: fixed;
       right: 16px;
@@ -754,18 +750,7 @@
       50% { box-shadow: 0 0 0 12px rgba(37, 99, 235, 0), 0 8px 24px rgba(30, 58, 138, 0.36); }
     }
 
-    @media (min-width: 768px) {
-      .jonathan-floating-orb {
-        right: 26px;
-        bottom: 26px;
-      }
-    }
-
-    .main-content {
-      padding-bottom: calc(var(--nav-height) + 92px + env(safe-area-inset-bottom));
-    }
-
-    /* Smart Brain v3.3 Header Controls */
+    /* Smart Brain Header Controls */
     .brain-head-controls {
       display: flex;
       align-items: center;
@@ -829,24 +814,37 @@
       font-size: 0.76rem;
       font-weight: 700;
     }
+
+    /* Responsive Desktop Overrides (kept last so mobile rules never override them) */
+    @media (min-width: 768px) {
+      .sidebar-toggle { display: inline-flex; }
+      .sidebar { display: flex; }
+      .bottom-nav { display: none; }
+      .main-content { padding: 24px 28px 64px; }
+      .toast { bottom: 24px; }
+      .jonathan-floating-orb {
+        right: 26px;
+        bottom: 26px;
+      }
+    }
   </style>
 </head>
 <body>
   <div id="app"></div>
 
-  <!-- Core Language, Content Sync & Chat Engines + Feature Modules (v3.5 Android App) -->
-  <script src="./lang.js?v=2.6"></script>
-  <script src="./content-sync.js?v=3.2"></script>
-  <script src="./chat.js?v=2.9"></script>
-  <script src="./diary.js?v=1.3"></script>
-  <script src="./timer.js?v=1.4"></script>
-  <script src="./media.js?v=2.3"></script>
-  <script src="./word.js?v=2.6"></script>
-  <script src="./voice.js?v=3.1"></script>
-  <script src="./routine.js?v=2.6"></script>
+  <!-- Core Language, Content Sync & Chat Engines + Feature Modules (v3.5) -->
+  <script src="./lang.js?v=3.5"></script>
+  <script src="./content-sync.js?v=3.5"></script>
+  <script src="./chat.js?v=3.5"></script>
+  <script src="./diary.js?v=3.5"></script>
+  <script src="./timer.js?v=3.5"></script>
+  <script src="./media.js?v=3.5"></script>
+  <script src="./word.js?v=3.5"></script>
+  <script src="./voice.js?v=3.5"></script>
+  <script src="./routine.js?v=3.5"></script>
   <script src="./companion.js?v=3.5"></script>
-  <script src="./tools.js?v=3.4"></script>
-  <script src="./alarms.js?v=3.4"></script>
+  <script src="./tools.js?v=3.5"></script>
+  <script src="./alarms.js?v=3.5"></script>
   <script type="module" src="./brain-bridge.js?v=3.5"></script>
 
   <script>
@@ -865,7 +863,7 @@
     });
 
     /* ============================================================
-       1. PLATFORM & LOCAL DATABASE LAYER (7 TABLES - READY FOR SQLITE)
+       1. PLATFORM & LOCAL DATABASE LAYER (7 TABLES)
        ============================================================ */
     const APP_VERSION = 'v3.5';
     const NAV_STATE_KEY = 'jonathan_nav_state_v1';
@@ -896,7 +894,14 @@
       return 'web';
     }
 
+    function getPlatformDisplayLabel() {
+      const p = getPlatformName();
+      const label = p === 'android' ? 'Android' : p === 'ios' ? 'iOS' : 'Web';
+      return `${label} ${APP_VERSION}`;
+    }
+
     let dbPromise = null;
+    let neuralUnsubscribe = null;
 
     function generateId(prefix = 'id') {
       if (typeof crypto !== 'undefined' && crypto.randomUUID) {
@@ -992,6 +997,16 @@
         .replace(/'/g, '&#39;');
     }
 
+    function getLocalDateIso(d = new Date()) {
+      const p2 = (n) => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+    }
+
+    function getLocalTimeHHMM(d = new Date()) {
+      const p2 = (n) => String(n).padStart(2, '0');
+      return `${p2(d.getHours())}:${p2(d.getMinutes())}`;
+    }
+
     function getTodayKey() {
       return WEEKDAYS[new Date().getDay()];
     }
@@ -1031,6 +1046,11 @@
       const nowMins = now.getHours() * 60 + now.getMinutes();
       const startMins = toMinutes(slot.startTime);
       const endMins = slot.endTime ? toMinutes(slot.endTime) : startMins + 30;
+      // Handle overnight slots (e.g., 23:00 to 01:00) cleanly
+      if (slot.endTime && endMins <= startMins) {
+        if (nowMins >= startMins || nowMins < endMins) return 'now';
+        return 'upcoming';
+      }
       if (nowMins >= startMins && nowMins < endMins) return 'now';
       if (nowMins < startMins) return 'upcoming';
       return 'past';
@@ -1118,16 +1138,35 @@
       counts: {}
     };
 
+    let lastKnownDateIso = getLocalDateIso();
+    let lastKnownDayKey = getTodayKey();
+
     const todayState = {
       mode: restoredNav.todayMode === 'detail' && restoredNav.activeSlotId ? 'detail' : 'list',
       filterMode: restoredNav.filterMode === 'all' ? 'all' : 'day',
-      selectedDay: getTodayKey(),
+      selectedDay: lastKnownDayKey,
       activeSlotId: restoredNav.activeSlotId || null,
       editingSlotId: null,
       confirmDelete: false,
       slots: [],
       formDraft: null
     };
+
+    function syncMidnightRollover(shouldRerender = false) {
+      const curDate = getLocalDateIso();
+      if (curDate === lastKnownDateIso) return;
+      const prevDayKey = lastKnownDayKey;
+      const newDayKey = getTodayKey();
+      lastKnownDateIso = curDate;
+      lastKnownDayKey = newDayKey;
+      if (todayState.selectedDay === prevDayKey) {
+        todayState.selectedDay = newDayKey;
+      }
+      if (!voiceDiaryState.isOpen && !voiceDiaryState.message && !voiceDiaryState.passage && !voiceDiaryState.prayer) {
+        voiceDiaryState.date = curDate;
+      }
+      if (shouldRerender) render();
+    }
 
     function persistNavState() {
       try {
@@ -1199,6 +1238,16 @@
       render();
     }
 
+    function openDiaryBook() {
+      if (window.JonathanModules?.word?.stopVoice) {
+        window.JonathanModules.word.stopVoice();
+      }
+      appState.activeTab = 'diary';
+      appState.diarySubView = 'book';
+      persistNavState();
+      render();
+    }
+
     function openPrayerList() {
       if (window.JonathanModules?.word?.stopVoice) {
         window.JonathanModules.word.stopVoice();
@@ -1253,6 +1302,7 @@
         refreshData,
         switchTab,
         openTimerHistory,
+        openDiaryBook,
         openPrayerList,
         openSystemSettings,
         openAlarmsTab,
@@ -1347,8 +1397,12 @@
         visibleSlots.length === 0
           ? `<section class="card empty-state">
               <div class="empty-icon">📅</div>
-              <div class="empty-title">${todayState.slots.length === 0 ? 'Your schedule is wide open' : `No slots scheduled for ${todayState.selectedDay}`}</div>
-              <p class="muted">Create any slot you want—Wake up, Pray, Read the Bible, Exercise, Study, Walk, or Call family.</p>
+              <div class="empty-title">${
+                todayState.slots.length === 0
+                  ? uiText('empty_schedule_title', 'Your schedule is wide open')
+                  : `${uiText('empty_day_prefix', 'No slots scheduled for')} ${todayState.selectedDay}`
+              }</div>
+              <p class="muted">${uiText('empty_schedule_desc', 'Create any slot you want—Wake up, Pray, Read the Bible, Exercise, Study, Walk, or Call family.')}</p>
               <div class="btn-row" style="justify-content:center;">
                 <button id="btn-empty-new-slot" class="btn btn-primary">${uiText('create_slot', '+ Create a Slot')}</button>
               </div>
@@ -1437,10 +1491,13 @@
     function renderSlotForm() {
       const draft = todayState.formDraft || createEmptyDraft();
       const isEditing = Boolean(todayState.editingSlotId);
+      const songs = window.JonathanModules?.tools?.getAvailableRingtones
+        ? window.JonathanModules.tools.getAvailableRingtones()
+        : [];
 
       return `
         <div class="back-bar">
-          <button id="btn-form-cancel" class="btn-back">← Cancel</button>
+          <button id="btn-form-cancel" class="btn-back">${uiText('btn_cancel', '← Cancel')}</button>
           <span class="muted" style="font-weight:600;">${isEditing ? 'Edit Slot' : 'New Slot'}</span>
         </div>
 
@@ -1505,14 +1562,55 @@
                            </select>
                          </div>
                          <div>
-                           <label class="form-label" for="slot-reminder-ringtone">🎵 In-App Audio</label>
+                           <label class="form-label" for="slot-reminder-ringtone">🎵 Custom Audio</label>
                            <select id="slot-reminder-ringtone" class="form-select">
                              <option value="" ${!draft.reminderConfig?.ringtoneMediaId ? 'selected' : ''}>Default Tone</option>
-                             ${(window.JonathanModules?.tools?.getAvailableRingtones ? window.JonathanModules.tools.getAvailableRingtones() : [])
+                             ${songs
                                .map((s) => `<option value="${escapeHtml(s.id)}" ${draft.reminderConfig?.ringtoneMediaId === s.id ? 'selected' : ''}>🎵 ${escapeHtml(s.title)}</option>`)
                                .join('')}
                            </select>
                          </div>
+                       </div>
+                     </div>`
+                  : ''
+              }
+
+              ${
+                draft.flags?.alarm
+                  ? `<label class="toggle-item">
+                       <div>
+                         <div class="toggle-title">⏰ Legacy Slot Alarm Challenge</div>
+                         <div class="toggle-desc">Uncheck to remove this legacy alarm (use Standalone Alarms tab for wake-up alarms)</div>
+                       </div>
+                       <input id="flag-alarm" type="checkbox" checked />
+                     </label>
+                     <div class="sub-panel">
+                       <div class="time-grid" style="margin-bottom:8px;">
+                         <div>
+                           <label class="form-label" for="alarm-challenge">Challenge</label>
+                           <select id="alarm-challenge" class="form-select">
+                             <option value="math" ${draft.alarmConfig?.challenge === 'math' ? 'selected' : ''}>Math Problems</option>
+                             <option value="verse" ${draft.alarmConfig?.challenge === 'verse' ? 'selected' : ''}>Type a Bible Verse</option>
+                             <option value="shake" ${draft.alarmConfig?.challenge === 'shake' ? 'selected' : ''}>Shake Phone</option>
+                           </select>
+                         </div>
+                         <div>
+                           <label class="form-label" for="alarm-difficulty">Difficulty</label>
+                           <select id="alarm-difficulty" class="form-select">
+                             <option value="easy" ${draft.alarmConfig?.difficulty === 'easy' ? 'selected' : ''}>Easy</option>
+                             <option value="medium" ${draft.alarmConfig?.difficulty === 'medium' ? 'selected' : ''}>Medium</option>
+                             <option value="hard" ${draft.alarmConfig?.difficulty === 'hard' ? 'selected' : ''}>Hard</option>
+                           </select>
+                         </div>
+                       </div>
+                       <div>
+                         <label class="form-label" for="alarm-ringtone">🎵 Alarm Ringtone</label>
+                         <select id="alarm-ringtone" class="form-select">
+                           <option value="" ${!draft.alarmConfig?.ringtoneMediaId ? 'selected' : ''}>Default Tone</option>
+                           ${songs
+                             .map((s) => `<option value="${escapeHtml(s.id)}" ${draft.alarmConfig?.ringtoneMediaId === s.id ? 'selected' : ''}>🎵 ${escapeHtml(s.title)}</option>`)
+                             .join('')}
+                         </select>
                        </div>
                      </div>`
                   : ''
@@ -1586,8 +1684,8 @@
             <button id="btn-detail-edit" class="btn btn-soft">${uiText('btn_edit', 'Edit')}</button>
             ${
               todayState.confirmDelete
-                ? '<button id="btn-detail-confirm-delete" class="btn btn-danger">Tap to Delete</button>'
-                : '<button id="btn-detail-delete" class="btn btn-danger">Delete</button>'
+                ? `<button id="btn-detail-confirm-delete" class="btn btn-danger">${uiText('btn_confirm_delete', 'Tap to Delete')}</button>`
+                : `<button id="btn-detail-delete" class="btn btn-danger">${uiText('btn_delete', 'Delete')}</button>`
             }
           </div>
         </div>
@@ -1635,7 +1733,7 @@
         ${
           slot.flags?.alarm
             ? `<section class="detail-module">
-                <div class="card-title" style="margin-bottom:6px;">⏰ Alarm Challenge</div>
+                <div class="card-title" style="margin-bottom:6px;">⏰ Legacy Alarm Challenge</div>
                 <p class="muted">
                   Challenge: <strong>${challengeNames[slot.alarmConfig?.challenge] || 'Math Problems'}</strong> •
                   Difficulty: <strong style="text-transform:capitalize;">${escapeHtml(slot.alarmConfig?.difficulty || 'medium')}</strong>
@@ -1648,9 +1746,9 @@
                     return hit ? hit.title : 'Built-in Warm Chime + Spoken Greeting';
                   })())}</strong>
                 </p>
-                <p class="muted" style="margin-top:6px;font-size:0.82rem;">Native lock-screen wake-up alarm is active on Android. Test your challenge below:</p>
                 <div class="btn-row">
                   <button type="button" id="btn-slot-test-alarm" class="btn btn-primary">${uiText('btn_test_alarm', '🔔 Test Alarm Challenge')}</button>
+                  <button type="button" id="btn-slot-remove-legacy-alarm" class="btn btn-soft">Remove Legacy Alarm</button>
                 </div>
               </section>`
             : ''
@@ -1676,9 +1774,9 @@
     function renderMoreTab(ctx) {
       const subNav = `
         <div class="sub-tabs-bar cols-3">
-          <button type="button" class="sub-tab-btn ${appState.moreSubView === 'hub' ? 'active' : ''}" data-more-sub="hub">🌟 Companion</button>
-          <button type="button" class="sub-tab-btn ${appState.moreSubView === 'history' ? 'active' : ''}" data-more-sub="history">⏱️ Timers</button>
-          <button type="button" class="sub-tab-btn ${appState.moreSubView === 'system' ? 'active' : ''}" data-more-sub="system">⚙️ System</button>
+          <button type="button" class="sub-tab-btn ${appState.moreSubView === 'hub' ? 'active' : ''}" data-more-sub="hub">${uiText('more_sub_hub', '🌟 Companion')}</button>
+          <button type="button" class="sub-tab-btn ${appState.moreSubView === 'history' ? 'active' : ''}" data-more-sub="history">${uiText('more_sub_history', '⏱️ Timers')}</button>
+          <button type="button" class="sub-tab-btn ${appState.moreSubView === 'system' ? 'active' : ''}" data-more-sub="system">${uiText('more_sub_system', '⚙️ System')}</button>
         </div>
       `;
 
@@ -1720,7 +1818,7 @@
       const neuralCardHtml = `
         <section class="card">
           <div class="card-header">
-            <h2 class="card-title">🧠 Smart Brain &amp; Neural Search (v3.5 • 100% On-Device)</h2>
+            <h2 class="card-title">🧠 Smart Brain &amp; Neural Search (${APP_VERSION} • 100% On-Device)</h2>
             <span class="badge-ok">${nStat.ready ? 'Neural Ready' : nStat.state === 'loading' ? `${nStat.progress}%` : 'Lexical Ready'}</span>
           </div>
           <p class="muted" style="font-size:0.84rem;margin-bottom:10px;">
@@ -1751,11 +1849,10 @@
             </div>
             <p class="muted">
               Version: <strong>${APP_VERSION}</strong> • Platform: <strong>${getPlatformName()}</strong>
-              (Capacitor Android Native)
+              ${isNativePlatform() ? '(Capacitor Native)' : '(Web Browser)'}
             </p>
             ${appState.dbError ? `<p style="color:var(--danger);margin-top:8px;">${escapeHtml(appState.dbError)}</p>` : ''}
             <div class="status-grid">${storeCards}</div>
-
           </section>
 
           ${
@@ -1776,8 +1873,8 @@
             : 0;
           const todayTopTabs = `
             <div class="sub-tabs-bar">
-              <button type="button" class="sub-tab-btn ${appState.todaySubView === 'schedule' ? 'active' : ''}" data-today-top-sub="schedule">📅 Schedule</button>
-              <button type="button" class="sub-tab-btn ${appState.todaySubView === 'alarms' ? 'active' : ''}" data-today-top-sub="alarms">⏰ Alarms${alarmCount > 0 ? ` (${alarmCount})` : ''}</button>
+              <button type="button" class="sub-tab-btn ${appState.todaySubView === 'schedule' ? 'active' : ''}" data-today-top-sub="schedule">${uiText('today_sub_schedule', '📅 Schedule')}</button>
+              <button type="button" class="sub-tab-btn ${appState.todaySubView === 'alarms' ? 'active' : ''}" data-today-top-sub="alarms">${uiText('today_sub_alarms', '⏰ Alarms')}${alarmCount > 0 ? ` (${alarmCount})` : ''}</button>
             </div>
           `;
           if (appState.todaySubView === 'alarms') {
@@ -1876,7 +1973,6 @@
             }
           }
         }
-        // Recount after module seeding (e.g., bundled verses & stories)
         appState.counts = await db.getCounts();
         if (window.JonathanBrainBridge?.refreshSemanticIndex) {
           window.JonathanBrainBridge.refreshSemanticIndex(getModuleContext());
@@ -1980,6 +2076,14 @@
       const fsRemChk = container.querySelector('#flag-fullscreen-reminder');
       if (fsRemChk) {
         fsRemChk.addEventListener('change', () => {
+          syncDraftFromDom(container);
+          render();
+        });
+      }
+
+      const legacyAlarmChk = container.querySelector('#flag-alarm');
+      if (legacyAlarmChk) {
+        legacyAlarmChk.addEventListener('change', () => {
           syncDraftFromDom(container);
           render();
         });
@@ -2095,17 +2199,16 @@
       const writeDiaryBtn = container.querySelector('#btn-slot-write-diary');
       if (writeDiaryBtn) {
         writeDiaryBtn.addEventListener('click', () => {
-          appState.diarySubView = 'book';
           if (window.JonathanModules?.diary?.openWriteForm) {
             window.JonathanModules.diary.openWriteForm();
           }
-          switchTab('diary');
+          openDiaryBook();
         });
       }
 
       const openDiaryBtn = container.querySelector('#btn-open-diary-tab');
       if (openDiaryBtn) {
-        openDiaryBtn.addEventListener('click', () => switchTab('diary'));
+        openDiaryBtn.addEventListener('click', () => openDiaryBook());
       }
 
       container.querySelector('#btn-slot-preview-fs')?.addEventListener('click', () => {
@@ -2144,7 +2247,8 @@
                 slotName: slot.name,
                 challenge: slot.alarmConfig?.challenge || 'math',
                 difficulty: slot.alarmConfig?.difficulty || 'medium',
-                ringtoneMediaId: slot.alarmConfig?.ringtoneMediaId || ''
+                ringtoneMediaId: slot.alarmConfig?.ringtoneMediaId || '',
+                isTest: true
               },
               getModuleContext()
             );
@@ -2152,12 +2256,22 @@
         });
       }
 
-      // Bind Daily Check-In, Progress Bar & One-Tap Check-Offs
+      container.querySelector('#btn-slot-remove-legacy-alarm')?.addEventListener('click', async () => {
+        const slot = todayState.slots.find((s) => s.id === todayState.activeSlotId);
+        if (!slot) return;
+        await slotsService.save({
+          ...slot,
+          flags: { ...slot.flags, alarm: false }
+        });
+        await refreshData();
+        render();
+        showToast('Legacy slot alarm removed.');
+      });
+
       if (todayState.mode === 'list' && window.JonathanModules?.routine) {
         window.JonathanModules.routine.bindTodayEnhancements(container, getModuleContext());
       }
 
-      // Bind Timer & Media Widgets inside Slot Detail
       if (todayState.mode === 'detail') {
         const slot = todayState.slots.find((s) => s.id === todayState.activeSlotId);
         if (slot) {
@@ -2173,12 +2287,13 @@
     }
 
     function render() {
+      syncMidnightRollover(false);
       const app = document.getElementById('app');
       const ctx = getModuleContext();
-      const platformLabel = `Android ${APP_VERSION}`;
-      const liveBannerHtml = window.JonathanModules?.timer
-        ? window.JonathanModules.timer.renderLiveBanner(ctx)
-        : '';
+      const platformLabel = getPlatformDisplayLabel();
+      const liveBannerHtml =
+        (window.JonathanModules?.timer ? window.JonathanModules.timer.renderLiveBanner(ctx) : '') +
+        (window.JonathanModules?.media?.renderCountdownBanner ? window.JonathanModules.media.renderCountdownBanner(ctx) : '');
 
       app.innerHTML = `
         <div class="app-shell ${appState.sidebarCollapsed ? 'sidebar-collapsed' : ''}">
@@ -2192,7 +2307,7 @@
               </div>
             </div>
             <div style="display:flex;align-items:center;gap:8px;">
-              <button type="button" id="btn-open-smart-brain" class="brain-fab-btn" title="Smart Brain Chat (v3.5)" aria-label="Smart Brain Chat">🧠</button>
+              <button type="button" id="btn-open-smart-brain" class="brain-fab-btn" title="Smart Brain Chat (${APP_VERSION})" aria-label="Smart Brain Chat">🧠</button>
               <span class="platform-pill">${platformLabel}</span>
             </div>
           </header>
@@ -2252,6 +2367,10 @@
           fBtn.addEventListener('click', openActiveFocus);
           stopBtn.parentElement.insertBefore(fBtn, stopBtn);
         }
+      }
+
+      if (window.JonathanModules?.media?.bindCountdownBanner) {
+        window.JonathanModules.media.bindCountdownBanner(app, ctx);
       }
 
       const mainEl = document.getElementById('main-content');
@@ -2319,9 +2438,11 @@
               window.JonathanBrainBridge.refreshSemanticIndex(ctx);
               showToast('Semantic verse & story index refreshed!');
             } else {
-              window.JonathanBrainBridge.onNeuralStatus(() => {
-                if (appState.activeTab === 'more' && appState.moreSubView === 'system') render();
-              });
+              if (!neuralUnsubscribe) {
+                neuralUnsubscribe = window.JonathanBrainBridge.onNeuralStatus(() => {
+                  if (appState.activeTab === 'more' && appState.moreSubView === 'system') render();
+                });
+              }
               window.JonathanBrainBridge.startNeural(ctx);
               showToast('Loading neural engine (~23 MB, cached once)...');
               render();
@@ -2337,16 +2458,15 @@
           if (window.JonathanModules?.tools) {
             window.JonathanModules.tools.bindSystemTools(mainEl, ctx);
           }
-
         }
       }
 
       renderFloatingOrb();
     }
 
-
     /* ============================================================
-       4. SMART BRAIN v3.3 + FLOATING AI ORB + CONTINUOUS VOICE + VOICE DIARY
+       4. SMART BRAIN v3.5 + FLOATING AI ORB + CONTINUOUS VOICE + VOICE DIARY
+          (Persistent input shell — never wipes user typing during speech/status updates)
        ============================================================ */
     const CONT_VOICE_KEY = 'jonathan_continuous_voice_v1';
 
@@ -2420,7 +2540,6 @@
         showToast('Voice module not ready.');
         return;
       }
-      // Interrupt Jonathan before opening microphone
       brainChatState.speechSeq += 1;
       const mySeq = brainChatState.speechSeq;
       brainChatState.isSpeaking = false;
@@ -2446,7 +2565,6 @@
       const clean = String(text || '').trim();
       if (!clean) return;
 
-      // Cancel any ongoing speech before replying
       brainChatState.speechSeq += 1;
       const mySeq = brainChatState.speechSeq;
       brainChatState.isSpeaking = false;
@@ -2484,7 +2602,6 @@
           brainChatState.isSpeaking = false;
           renderBrainModal();
           renderFloatingOrb();
-          // Continuous back-and-forth voice loop when speaking by voice & modal still open
           const isGoodbye = res?.intent === 'goodbye' || res?.intent === 'good_night' || res?.intent === 'voice_off';
           if (opts.fromVoice && brainChatState.continuousMode && brainChatState.isOpen && !isGoodbye) {
             setTimeout(() => {
@@ -2497,17 +2614,69 @@
       }
     }
 
-    function renderBrainModal() {
+    function ensureBrainModalDom() {
       let backdrop = document.getElementById('jonathan-brain-modal');
-      if (!backdrop) {
-        backdrop = document.createElement('div');
-        backdrop.id = 'jonathan-brain-modal';
-        backdrop.className = 'brain-modal-backdrop';
-        backdrop.addEventListener('click', (e) => {
-          if (e.target === backdrop) closeSmartBrainModal();
+      if (backdrop) return backdrop;
+
+      backdrop = document.createElement('div');
+      backdrop.id = 'jonathan-brain-modal';
+      backdrop.className = 'brain-modal-backdrop';
+      backdrop.addEventListener('click', (e) => {
+        if (e.target === backdrop) closeSmartBrainModal();
+      });
+
+      backdrop.innerHTML = `
+        <div class="brain-modal-sheet" role="dialog" aria-label="Jonathan Smart Brain">
+          <div class="brain-modal-head">
+            <div style="min-width:0;">
+              <div style="font-weight:700;font-size:1rem;">🧠 Jonathan Smart Brain</div>
+              <div id="brain-status-line" style="font-size:0.74rem;opacity:0.92;"></div>
+            </div>
+            <div class="brain-head-controls">
+              <button type="button" id="btn-brain-stop-speech" class="brain-pill-stop" title="Stop Jonathan speaking" style="display:none;">🔇 Stop</button>
+              <button type="button" id="btn-brain-toggle-cont" class="brain-pill-toggle" title="Toggle continuous voice conversation"></button>
+              <button type="button" id="btn-close-brain-modal" style="color:#fff;font-size:1.1rem;padding:4px 6px;">✕</button>
+            </div>
+          </div>
+          <div id="brain-chat-log" class="brain-chat-log"></div>
+          <div id="brain-quick-row" class="brain-quick-row"></div>
+          <form id="brain-chat-form" class="brain-input-row" autocomplete="off">
+            <button type="button" id="btn-brain-mic" class="btn btn-soft" title="Speak to Jonathan" aria-label="Speak to Jonathan" style="padding:10px 12px;font-size:1.05rem;">🎙️</button>
+            <input id="brain-chat-input" class="form-input" type="text" placeholder="Tap 🎙️ or type..." style="flex:1;" />
+            <button type="submit" class="btn btn-primary">Send</button>
+          </form>
+        </div>
+      `;
+
+      document.body.appendChild(backdrop);
+
+      backdrop.querySelector('#btn-close-brain-modal')?.addEventListener('click', closeSmartBrainModal);
+      backdrop.querySelector('#btn-brain-stop-speech')?.addEventListener('click', cancelBrainSpeech);
+      backdrop.querySelector('#btn-brain-toggle-cont')?.addEventListener('click', () => {
+        brainChatState.continuousMode = !brainChatState.continuousMode;
+        try { localStorage.setItem(CONT_VOICE_KEY, brainChatState.continuousMode ? '1' : '0'); } catch (_) {}
+        renderBrainModal();
+        showToast(brainChatState.continuousMode ? '🔁 Continuous Voice ON' : '🔁 Continuous Voice OFF');
+      });
+      backdrop.querySelector('#btn-brain-mic')?.addEventListener('click', runBrainVoiceTurn);
+
+      const form = backdrop.querySelector('#brain-chat-form');
+      if (form) {
+        const inp = backdrop.querySelector('#brain-chat-input');
+        form.addEventListener('submit', (e) => {
+          e.preventDefault();
+          const val = inp?.value || '';
+          if (!val.trim()) return;
+          if (inp) inp.value = '';
+          sendBrainMessage(val, { fromVoice: false });
         });
-        document.body.appendChild(backdrop);
       }
+
+      return backdrop;
+    }
+
+    function renderBrainModal() {
+      const backdrop = ensureBrainModalDom();
       if (!brainChatState.isOpen) {
         backdrop.classList.remove('open');
         renderFloatingOrb();
@@ -2524,66 +2693,39 @@
         ? '🔁 Continuous Voice ON • Tap 🎙️ to converse'
         : 'Alarms • Schedule • Diary • Verses • Stories • Jokes';
 
-      const bubbles = brainChatState.messages
-        .map((m) => `<div class="brain-bubble ${m.role === 'user' ? 'user' : 'bot'}">${escapeHtml(m.text)}</div>`)
-        .join('');
-      const chips = (brainChatState.quickReplies || [])
-        .map((q) => `<button type="button" class="brain-quick-chip" data-brain-quick="${escapeHtml(q)}">${escapeHtml(q)}</button>`)
-        .join('');
+      const statusEl = backdrop.querySelector('#brain-status-line');
+      if (statusEl) statusEl.textContent = statusLine;
 
-      backdrop.innerHTML = `
-        <div class="brain-modal-sheet" role="dialog" aria-label="Jonathan Smart Brain">
-          <div class="brain-modal-head">
-            <div style="min-width:0;">
-              <div style="font-weight:700;font-size:1rem;">🧠 Jonathan Smart Brain</div>
-              <div style="font-size:0.74rem;opacity:0.92;">${escapeHtml(statusLine)}</div>
-            </div>
-            <div class="brain-head-controls">
-              ${
-                brainChatState.isSpeaking
-                  ? '<button type="button" id="btn-brain-stop-speech" class="brain-pill-stop" title="Stop Jonathan speaking">🔇 Stop</button>'
-                  : ''
-              }
-              <button type="button" id="btn-brain-toggle-cont" class="brain-pill-toggle ${brainChatState.continuousMode ? 'active' : ''}" title="Toggle continuous voice conversation">
-                🔁 ${brainChatState.continuousMode ? 'Auto ON' : 'Auto OFF'}
-              </button>
-              <button type="button" id="btn-close-brain-modal" style="color:#fff;font-size:1.1rem;padding:4px 6px;">✕</button>
-            </div>
-          </div>
-          <div id="brain-chat-log" class="brain-chat-log">${bubbles}</div>
-          ${chips ? `<div class="brain-quick-row">${chips}</div>` : ''}
-          <form id="brain-chat-form" class="brain-input-row" autocomplete="off">
-            <button type="button" id="btn-brain-mic" class="btn btn-soft" title="Speak to Jonathan" aria-label="Speak to Jonathan" style="padding:10px 12px;font-size:1.05rem;" ${brainChatState.isListening ? 'disabled' : ''}>${brainChatState.isListening ? '⏳' : '🎙️'}</button>
-            <input id="brain-chat-input" class="form-input" type="text" placeholder="Tap 🎙️ or type..." style="flex:1;" />
-            <button type="submit" class="btn btn-primary">Send</button>
-          </form>
-        </div>
-      `;
+      const stopBtn = backdrop.querySelector('#btn-brain-stop-speech');
+      if (stopBtn) stopBtn.style.display = brainChatState.isSpeaking ? 'inline-block' : 'none';
+
+      const contBtn = backdrop.querySelector('#btn-brain-toggle-cont');
+      if (contBtn) {
+        contBtn.classList.toggle('active', brainChatState.continuousMode);
+        contBtn.textContent = `🔁 ${brainChatState.continuousMode ? 'Auto ON' : 'Auto OFF'}`;
+      }
+
+      const micBtn = backdrop.querySelector('#btn-brain-mic');
+      if (micBtn) {
+        micBtn.disabled = brainChatState.isListening;
+        micBtn.textContent = brainChatState.isListening ? '⏳' : '🎙️';
+      }
 
       const logEl = backdrop.querySelector('#brain-chat-log');
-      if (logEl) logEl.scrollTop = logEl.scrollHeight;
+      if (logEl) {
+        logEl.innerHTML = brainChatState.messages
+          .map((m) => `<div class="brain-bubble ${m.role === 'user' ? 'user' : 'bot'}">${escapeHtml(m.text)}</div>`)
+          .join('');
+        logEl.scrollTop = logEl.scrollHeight;
+      }
 
-      backdrop.querySelector('#btn-close-brain-modal')?.addEventListener('click', closeSmartBrainModal);
-      backdrop.querySelector('#btn-brain-stop-speech')?.addEventListener('click', cancelBrainSpeech);
-      backdrop.querySelector('#btn-brain-toggle-cont')?.addEventListener('click', () => {
-        brainChatState.continuousMode = !brainChatState.continuousMode;
-        try { localStorage.setItem(CONT_VOICE_KEY, brainChatState.continuousMode ? '1' : '0'); } catch (_) {}
-        renderBrainModal();
-        showToast(brainChatState.continuousMode ? '🔁 Continuous Voice ON' : '🔁 Continuous Voice OFF');
-      });
-
-      backdrop.querySelectorAll('[data-brain-quick]').forEach((btn) => {
-        btn.addEventListener('click', () => sendBrainMessage(btn.dataset.brainQuick, { fromVoice: false }));
-      });
-
-      backdrop.querySelector('#btn-brain-mic')?.addEventListener('click', runBrainVoiceTurn);
-
-      const form = backdrop.querySelector('#brain-chat-form');
-      if (form) {
-        const inp = backdrop.querySelector('#brain-chat-input');
-        form.addEventListener('submit', (e) => {
-          e.preventDefault();
-          sendBrainMessage(inp?.value || '', { fromVoice: false });
+      const quickEl = backdrop.querySelector('#brain-quick-row');
+      if (quickEl) {
+        quickEl.innerHTML = (brainChatState.quickReplies || [])
+          .map((q) => `<button type="button" class="brain-quick-chip" data-brain-quick="${escapeHtml(q)}">${escapeHtml(q)}</button>`)
+          .join('');
+        quickEl.querySelectorAll('[data-brain-quick]').forEach((btn) => {
+          btn.addEventListener('click', () => sendBrainMessage(btn.dataset.brainQuick, { fromVoice: false }));
         });
       }
     }
@@ -2600,7 +2742,7 @@
     window.openSmartBrainModal = openSmartBrainModal;
 
     /* ============================================================
-       4B. 1-TAP VOICE DIARY DICTATION SHEET (v3.3)
+       4B. 1-TAP VOICE DIARY DICTATION SHEET (UNIFIED DIARY SCHEMA)
        ============================================================ */
     const voiceDiaryState = {
       isOpen: false,
@@ -2610,14 +2752,14 @@
       prayer: ''
     };
 
-    function getLocalDateIso(d = new Date()) {
-      const p2 = (n) => String(n).padStart(2, '0');
-      return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
-    }
-
     function openVoiceDiaryModal() {
       voiceDiaryState.isOpen = true;
-      if (!voiceDiaryState.date) voiceDiaryState.date = getLocalDateIso();
+      // Always refresh date to today when opening a fresh entry (fixes midnight staleness)
+      if (!voiceDiaryState.passage && !voiceDiaryState.message && !voiceDiaryState.prayer) {
+        voiceDiaryState.date = getLocalDateIso();
+      } else if (!voiceDiaryState.date) {
+        voiceDiaryState.date = getLocalDateIso();
+      }
       renderVoiceDiaryModal();
     }
 
@@ -2666,10 +2808,10 @@
 
             <div>
               <div class="voice-field-head">
-                <label class="form-label" for="vd-message" style="margin:0;">What God Showed Me / Reflection *</label>
+                <label class="form-label" for="vd-message" style="margin:0;">What God Showed Me / Reflection</label>
                 <button type="button" class="voice-dictate-mini" data-vd-mic="message">🎙️ Speak</button>
               </div>
-              <textarea id="vd-message" class="form-textarea" placeholder="Speak or type your reflection..." required>${escapeHtml(voiceDiaryState.message)}</textarea>
+              <textarea id="vd-message" class="form-textarea" placeholder="Speak or type your reflection...">${escapeHtml(voiceDiaryState.message)}</textarea>
             </div>
 
             <div>
@@ -2724,18 +2866,21 @@
       backdrop.querySelector('#voice-diary-form')?.addEventListener('submit', async (e) => {
         e.preventDefault();
         syncFields();
-        if (!voiceDiaryState.message.trim() && !voiceDiaryState.passage.trim()) {
-          showToast('Please speak or type a reflection first.');
+        if (!voiceDiaryState.message.trim() && !voiceDiaryState.passage.trim() && !voiceDiaryState.prayer.trim()) {
+          showToast('Please speak or type a reflection, passage, or prayer first.');
           return;
         }
-        const nowIso = new Date().toISOString();
+        const now = new Date();
+        const nowIso = now.toISOString();
+        const savedDate = voiceDiaryState.date || getLocalDateIso(now);
         const record = {
           id: db.generateId('diary'),
-          date: voiceDiaryState.date || getLocalDateIso(),
+          date: savedDate,
+          time: getLocalTimeHHMM(now),
           passage: voiceDiaryState.passage.trim(),
           message: voiceDiaryState.message.trim(),
-          prayer: voiceDiaryState.prayer.trim(),
-          notes: '',
+          prayerNote: voiceDiaryState.prayer.trim(),
+          freeWriting: '',
           createdAt: nowIso,
           updatedAt: nowIso
         };
@@ -2746,13 +2891,16 @@
         voiceDiaryState.prayer = '';
         voiceDiaryState.date = getLocalDateIso();
         renderVoiceDiaryModal();
+        if (window.JonathanModules?.diary?.openDate) {
+          window.JonathanModules.diary.openDate(savedDate);
+        }
         await refreshData();
         render();
         showToast('📖 Voice diary entry saved!');
       });
     }
 
-    // Android Native App Mode (v3.5)
+    // Android Native App Shortcuts & Deep Links (v3.5)
     function handleNativeShortcutAction(action) {
       const act = String(action || '').trim().toLowerCase();
       if (!act) return false;
@@ -2762,8 +2910,7 @@
         return true;
       }
       if (act === 'voice_diary') {
-        appState.diarySubView = 'book';
-        switchTab('diary');
+        openDiaryBook();
         setTimeout(() => openVoiceDiaryModal(), 120);
         return true;
       }
@@ -2802,17 +2949,19 @@
       } catch (_) {}
     }
 
-    // Save current tab/view before page unload or backgrounding
     window.addEventListener('pagehide', persistNavState);
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') {
         persistNavState();
       } else if (document.visibilityState === 'visible') {
+        syncMidnightRollover(true);
         checkAndConsumeNativeShortcut();
       }
     });
+    setInterval(() => syncMidnightRollover(true), 60000);
 
-    (async function init() {
+    // Wait for DOMContentLoaded so deferred ES module (brain-bridge.js) is guaranteed ready
+    async function initApp() {
       await refreshData();
       render();
       wireNativeShortcutListener();
@@ -2836,7 +2985,13 @@
       if (window.JonathanModules?.voice?.maybeShowWelcome) {
         window.JonathanModules.voice.maybeShowWelcome(ctx);
       }
-    })();
+    }
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', initApp, { once: true });
+    } else {
+      initApp();
+    }
   </script>
 </body>
-  </html>
+    </html>
