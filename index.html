@@ -834,7 +834,7 @@
 <body>
   <div id="app"></div>
 
-  <!-- Core Language, Content Sync & Chat Engines + Feature Modules (v3.4 Android App) -->
+  <!-- Core Language, Content Sync & Chat Engines + Feature Modules (v3.5 Android App) -->
   <script src="./lang.js?v=2.6"></script>
   <script src="./content-sync.js?v=3.2"></script>
   <script src="./chat.js?v=2.9"></script>
@@ -847,7 +847,7 @@
   <script src="./companion.js?v=3.4"></script>
   <script src="./tools.js?v=3.4"></script>
   <script src="./alarms.js?v=3.4"></script>
-  <script type="module" src="./brain-bridge.js?v=3.4"></script>
+  <script type="module" src="./brain-bridge.js?v=3.5"></script>
 
   <script>
     /* ============================================================
@@ -867,7 +867,7 @@
     /* ============================================================
        1. PLATFORM & LOCAL DATABASE LAYER (7 TABLES - READY FOR SQLITE)
        ============================================================ */
-    const APP_VERSION = 'v3.4';
+    const APP_VERSION = 'v3.5';
     const NAV_STATE_KEY = 'jonathan_nav_state_v1';
     const DB_NAME = 'jonathan_local_db';
     const DB_VERSION = 1;
@@ -1648,7 +1648,7 @@
                     return hit ? hit.title : 'Built-in Warm Chime + Spoken Greeting';
                   })())}</strong>
                 </p>
-                <p class="muted" style="margin-top:6px;font-size:0.82rem;">Native lock-screen wake-up alarm connects in Phase 4 (Android build). Test your challenge below:</p>
+                <p class="muted" style="margin-top:6px;font-size:0.82rem;">Native lock-screen wake-up alarm is active on Android. Test your challenge below:</p>
                 <div class="btn-row">
                   <button type="button" id="btn-slot-test-alarm" class="btn btn-primary">${uiText('btn_test_alarm', '🔔 Test Alarm Challenge')}</button>
                 </div>
@@ -1720,11 +1720,11 @@
       const neuralCardHtml = `
         <section class="card">
           <div class="card-header">
-            <h2 class="card-title">🧠 Smart Brain &amp; Neural Search (v3.4)</h2>
+            <h2 class="card-title">🧠 Smart Brain &amp; Neural Search (v3.5 • 100% On-Device)</h2>
             <span class="badge-ok">${nStat.ready ? 'Neural Ready' : nStat.state === 'loading' ? `${nStat.progress}%` : 'Lexical Ready'}</span>
           </div>
           <p class="muted" style="font-size:0.84rem;margin-bottom:10px;">
-            Layer 1 (instant offline NLU + Telugu support) is always active. Optionally enable Layer 2 (<strong>all-MiniLM-L6-v2</strong>, ~23 MB cached once) for paraphrase understanding and semantic verse/story search.
+            100% private &amp; offline (zero cloud AI). Layer 1 handles bilingual English &amp; తెలుగు replies, Bible/Prayer Companion, Schedule Assistant, Goals, Memory &amp; Vault. Optionally enable Layer 2 (<strong>all-MiniLM-L6-v2</strong>, ~23 MB cached once) for semantic search across Verses, Stories, Diary, Vault &amp; Memory.
           </p>
           <div class="muted" style="font-size:0.78rem;margin-bottom:10px;">
             Status: <strong>${escapeHtml(nStat.message || 'Ready')}</strong>
@@ -2192,7 +2192,7 @@
               </div>
             </div>
             <div style="display:flex;align-items:center;gap:8px;">
-              <button type="button" id="btn-open-smart-brain" class="brain-fab-btn" title="Smart Brain Chat (v3.0)" aria-label="Smart Brain Chat">🧠</button>
+              <button type="button" id="btn-open-smart-brain" class="brain-fab-btn" title="Smart Brain Chat (v3.5)" aria-label="Smart Brain Chat">🧠</button>
               <span class="platform-pill">${platformLabel}</span>
             </div>
           </header>
@@ -2359,9 +2359,9 @@
       })(),
       speechSeq: 0,
       messages: [
-        { role: 'bot', text: 'Hi! I am Jonathan v3.4 (100% offline). Try “Daily summary”, “Show my goals”, “Remember that...”, “Save note: ...”, “Give me a verse”, or “Wake me at 6”.' }
+        { role: 'bot', text: "Hi! I am Jonathan v3.5 (100% private & offline, English + తెలుగు). Try “Daily summary”, “What's next?”, “When am I free?”, “Verse about peace”, “Add prayer: ...”, or “ఒక వాక్యం చెప్పు”." }
       ],
-      quickReplies: ['Daily summary', 'Show my goals', 'Give me a verse', 'Tell me a joke']
+      quickReplies: ['Daily summary', "What's next?", 'Give me a verse', 'Show my goals']
     };
 
     function renderFloatingOrb() {
@@ -2752,30 +2752,88 @@
       });
     }
 
-    // Android Native App Mode (v3.4)
+    // Android Native App Mode (v3.5)
+    function handleNativeShortcutAction(action) {
+      const act = String(action || '').trim().toLowerCase();
+      if (!act) return false;
+
+      if (act === 'talk') {
+        openSmartBrainModal(true);
+        return true;
+      }
+      if (act === 'voice_diary') {
+        appState.diarySubView = 'book';
+        switchTab('diary');
+        setTimeout(() => openVoiceDiaryModal(), 120);
+        return true;
+      }
+      if (act === 'summary') {
+        openCompanionHub('summary');
+        return true;
+      }
+      if (act === 'alarms') {
+        openAlarmsTab();
+        return true;
+      }
+      return false;
+    }
+
+    async function checkAndConsumeNativeShortcut() {
+      const plugin = window.Capacitor?.Plugins?.JonathanAlarm;
+      if (!plugin || typeof plugin.consumeLaunchShortcut !== 'function') return false;
+      try {
+        const res = await plugin.consumeLaunchShortcut();
+        if (res && res.action) {
+          return handleNativeShortcutAction(res.action);
+        }
+      } catch (_) {}
+      return false;
+    }
+
+    function wireNativeShortcutListener() {
+      const plugin = window.Capacitor?.Plugins?.JonathanAlarm;
+      if (!plugin || typeof plugin.addListener !== 'function') return;
+      try {
+        plugin.addListener('shortcutTriggered', (payload) => {
+          if (payload && payload.action) {
+            handleNativeShortcutAction(payload.action);
+          }
+        });
+      } catch (_) {}
+    }
 
     // Save current tab/view before page unload or backgrounding
     window.addEventListener('pagehide', persistNavState);
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden') persistNavState();
+      if (document.visibilityState === 'hidden') {
+        persistNavState();
+      } else if (document.visibilityState === 'visible') {
+        checkAndConsumeNativeShortcut();
+      }
     });
 
     (async function init() {
       await refreshData();
       render();
+      wireNativeShortcutListener();
 
       const ctx = getModuleContext();
+      const handledNativeShortcut = await checkAndConsumeNativeShortcut();
+      if (handledNativeShortcut) return;
+
       let launchAction = '';
       try {
         launchAction = new URLSearchParams(window.location.search).get('action') || '';
       } catch (_) {}
 
-      if (launchAction === 'talk' && window.JonathanModules?.voice?.openTalkSheet) {
+      if (launchAction) {
         try {
           history.replaceState({}, '', window.location.pathname);
         } catch (_) {}
-        window.JonathanModules.voice.openTalkSheet(ctx, true);
-      } else if (window.JonathanModules?.voice?.maybeShowWelcome) {
+        if (handleNativeShortcutAction(launchAction)) return;
+      }
+
+      if (window.JonathanModules?.voice?.maybeShowWelcome) {
         window.JonathanModules.voice.maybeShowWelcome(ctx);
       }
     })();
