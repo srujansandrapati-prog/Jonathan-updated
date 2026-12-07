@@ -1,25 +1,29 @@
 /* ============================================================
-   JONATHAN — v3.4 SMART BRAIN BRIDGE & COMPANION NLU ENGINE
-   - Connects seamlessly with existing jonathan-brain.js (38+ intents)
-   - Manages optional MiniLM-L6-v2 Web Worker (ai-worker.js) for
-     semantic search across Verses, Stories, Vault Notes & Memories
-   - Adds native v3.4 Companion Intents (English & తెలుగు):
-       * Local Memory ("remember that...", "what do you remember...", "forget...")
-       * Goals ("add goal...", "my goals", "complete goal...")
-       * Daily & Weekly Summaries ("daily summary", "weekly summary", "how was my week")
-       * Knowledge Vault ("save note...", "search vault for...")
-       * Contextual follow-ups ("remember that", "save that to vault", "tell me another")
+   JONATHAN — v3.5 BILINGUAL SMART BRAIN BRIDGE & COMPANION NLU ENGINE
+   100% Private, On-Device, Zero-Cloud Intelligence (4 GB RAM Friendly)
+   - Full Bilingual Replies: English + Natural తెలుగు (Telugu script & Romanized Telugu)
+   - Bible Companion: Topic/emotion verse & story search (Lexical + MiniLM), Daily Devotional
+   - Prayer Companion: Add prayer requests, list active/answered prayers, mark answered, mood prayers
+   - Schedule Assistant: What's now/next (with countdown), Free time finder, Remaining slots, Quick-add
+   - Enhanced Diary Search: Keyword, Bible book, Yesterday/Today/Last Week/Date + MiniLM semantic search
+   - Companion Hub Integration: Local Memory, Goals Tracker, Daily/Weekly Summaries, Knowledge Vault
+   - Seamless delegation to existing jonathan-brain.js (38+ intents)
    ============================================================ */
 
 let brainCorePromise = null;
 let brainInstance = null;
 let activeCtx = null;
 
+const PRAYERS_KEY = 'jonathan_prayers_v1';
+const SLOT_CHECKS_KEY = 'jonathan_slot_checks_v1';
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
 // Short-term in-session conversational context (100% local, never leaves device)
 const sessionCtx = {
   lastBotReply: '',
   lastIntent: '',
   lastUserText: '',
+  lastVerse: null,
   history: []
 };
 
@@ -56,8 +60,22 @@ function onNeuralStatus(fn) {
   return () => neural.listeners.delete(fn);
 }
 
-function hasTelugu(str) {
+/* ============================================================
+   0. BILINGUAL (ENGLISH + TELUGU) & DATE/TIME HELPERS
+   ============================================================ */
+function hasTeluguScript(str) {
   return /[\u0C00-\u0C7F]/.test(String(str || ''));
+}
+
+function hasRomanTelugu(str) {
+  return /\b(naaku|naku|cheppu|cheppandi|vaakyam|vakyam|prardhana|prarthana|katha|gurtunchuko|gurthunchuko|saramsam|saraamsam|roju|repu|ninna|taruvata|tarvata|khali|samayam|pettu|chupinchu|vethuku|ela\s+unnav|namaskaram|shubhodayam|shubharatri|bhayam|shanti|dhairyam)\b/i.test(
+    String(str || '')
+  );
+}
+
+function detectTelugu(str) {
+  if (hasTeluguScript(str) || hasRomanTelugu(str)) return true;
+  return Boolean(window.JonathanLang?.isTeluguContent?.());
 }
 
 function pad2(n) {
@@ -79,8 +97,84 @@ function formatTime12h(time24) {
   return `${h}:${mStr} ${p}`;
 }
 
+function toMinutes(time24) {
+  if (!time24 || !time24.includes(':')) return 0;
+  const [h, m] = time24.split(':').map(Number);
+  return h * 60 + m;
+}
+
+function minsToTime12h(totalMins) {
+  const clamped = ((totalMins % 1440) + 1440) % 1440;
+  const h = Math.floor(clamped / 60);
+  const m = clamped % 60;
+  return formatTime12h(`${pad2(h)}:${pad2(m)}`);
+}
+
+function formatDurationShort(mins, isTe = false) {
+  const m = Math.max(0, Math.round(mins));
+  const h = Math.floor(m / 60);
+  const r = m % 60;
+  if (isTe) {
+    if (h === 0) return `${r} నిమిషాలు`;
+    if (r === 0) return `${h} గంట${h > 1 ? 'లు' : ''}`;
+    return `${h} గం ${r} ని`;
+  }
+  if (h === 0) return `${r} min`;
+  if (r === 0) return `${h} hr`;
+  return `${h}h ${r}m`;
+}
+
+function parseTimeFromUtterance(str) {
+  const s = String(str || '');
+  // Match 6:30 am, 6 am, 18:30, 5.30 pm, 6 కి, 5:30 గంటలకు
+  const m = s.match(/\b(\d{1,2})(?:[:.](\d{2}))?\s*(a\.?m\.?|p\.?m\.?|ఉదయం|సాయంత్రం|రాత్రి|మధ్యాహ్నం)?\b/i);
+  if (!m) return null;
+  let h = Number(m[1]);
+  const min = m[2] ? Number(m[2]) : 0;
+  if (h > 23 || min > 59) return null;
+  const mer = (m[3] || '').toLowerCase();
+  if (/p\.?m\.?|సాయంత్రం|రాత్రి|మధ్యాహ్నం/.test(mer)) {
+    if (h < 12) h += 12;
+  } else if (/a\.?m\.?|ఉదయం/.test(mer)) {
+    if (h === 12) h = 0;
+  } else if (!m[2] && !mer) {
+    // Bare number like "wake me at 6" -> if <= 5 and evening context, adjust; otherwise keep sensible
+    if (h >= 1 && h <= 4 && /evening|night|study|afternoon|pm/i.test(s)) h += 12;
+  }
+  return `${pad2(h)}:${pad2(min)}`;
+}
+
+function readJsonLS(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return parsed !== null && parsed !== undefined ? parsed : fallback;
+  } catch (_) {
+    return fallback;
+  }
+}
+
+function writeJsonLS(key, val) {
+  try { localStorage.setItem(key, JSON.stringify(val)); } catch (_) {}
+}
+
+function getQuickChips(isTe, group = 'default') {
+  if (isTe) {
+    if (group === 'bible') return ['మరో వాక్యం చెప్పు', 'దీన్ని డైరీలో సేవ్ చేయి', 'నా కోసం ప్రార్థించు', 'ఈరోజు సారాంశం'];
+    if (group === 'prayer') return ['నా ప్రార్థనలు చూపించు', 'ఒక వాక్యం చెప్పు', 'ఈరోజు సారాంశం'];
+    if (group === 'schedule') return ['ఖాళీ సమయం ఎప్పుడు?', 'మిగిలిన స్లాట్లు ఏవి?', 'ఈరోజు సారాంశం'];
+    return ['ఈరోజు సారాంశం', 'ఒక వాక్యం చెప్పు', 'తర్వాత స్లాట్ ఏంటి?', 'నా లక్ష్యాలు'];
+  }
+  if (group === 'bible') return ['Give me another verse', 'Save that to diary', 'Pray for me', 'Daily summary'];
+  if (group === 'prayer') return ['Show my prayers', 'Give me a verse', 'Daily summary'];
+  if (group === 'schedule') return ['When am I free?', 'Remaining slots today', 'Daily summary'];
+  return ['Daily summary', "What's next?", 'Give me a verse', 'Show my goals'];
+}
+
 /* ============================================================
-   1. OPTIONAL MINILM SEMANTIC WORKER BRIDGE (VERSES, STORIES, VAULT)
+   1. OPTIONAL MINILM SEMANTIC WORKER BRIDGE
+      (INDEXES VERSES, STORIES, VAULT, MEMORIES & DIARY ENTRIES)
    ============================================================ */
 function postWorkerRpc(type, payload, timeoutMs = 12000) {
   return new Promise((resolve) => {
@@ -110,9 +204,10 @@ function postWorkerRpc(type, payload, timeoutMs = 12000) {
 async function indexLibraryInWorker(ctx) {
   if (!neural.worker || !neural.ready || !ctx?.db) return;
   try {
-    const [verses, stories] = await Promise.all([
+    const [verses, stories, diary] = await Promise.all([
       ctx.db.getAll(ctx.STORES.VERSES).catch(() => []),
-      ctx.db.getAll(ctx.STORES.STORIES).catch(() => [])
+      ctx.db.getAll(ctx.STORES.STORIES).catch(() => []),
+      ctx.db.getAll(ctx.STORES.DIARY_ENTRIES).catch(() => [])
     ]);
     const vaultNotes = window.JonathanModules?.companion?.listVault?.() || [];
     const memories = window.JonathanModules?.companion?.listMemories?.() || [];
@@ -123,6 +218,9 @@ async function indexLibraryInWorker(ctx) {
     });
     (stories || []).forEach((s) => {
       docs.push({ id: `story:${s.id}`, kind: 'story', text: `${s.title || ''} ${s.reference || ''} ${s.takeaway || ''} ${(s.text || '').slice(0, 260)}` });
+    });
+    (diary || []).forEach((d) => {
+      docs.push({ id: `diary:${d.id}`, kind: 'diary', text: `${d.date || ''} ${d.passage || ''} ${d.message || ''} ${d.prayer || ''} ${d.notes || ''}` });
     });
     vaultNotes.forEach((n) => {
       docs.push({ id: `vault:${n.id}`, kind: 'vault', text: `${n.title || ''} ${(n.tags || []).join(' ')} ${n.content || ''}` });
@@ -219,7 +317,368 @@ async function clearNeural() {
 }
 
 /* ============================================================
-   2. APP ACTION EXECUTOR FOR EXISTING JONATHAN-BRAIN.JS (38+ INTENTS)
+   2. PRAYER LIST & BIBLE COMPANION HELPERS
+   ============================================================ */
+const TOPIC_ALIASES = {
+  anxiety: ['anxiety', 'anxious', 'worry', 'worried', 'fear', 'afraid', 'stress', 'stressed', 'tension', 'భయం', 'ఆందోళన', 'చింత'],
+  peace: ['peace', 'calm', 'rest', 'still', 'శాంతి', 'సమాధానం', 'ప్రశాంతత'],
+  strength: ['strength', 'strong', 'weak', 'tired', 'energy', 'courage', 'బలం', 'ధైర్యం', 'అలసట'],
+  study: ['study', 'exam', 'wisdom', 'focus', 'knowledge', 'gate', 'చదువు', 'పరీక్ష', 'జ్ఞానం', 'ఏకాగ్రత'],
+  sad: ['sad', 'lonely', 'hurt', 'broken', 'cry', 'comfort', 'బాధ', 'ఒంటరితనం', 'దుఃఖం'],
+  gratitude: ['thank', 'thanks', 'grateful', 'gratitude', 'praise', 'joy', 'కృతజ్ఞత', 'వందనాలు', 'సంతోషం'],
+  guidance: ['guide', 'guidance', 'direction', 'decision', 'path', 'దారి', 'నడిపింపు', 'నిర్ణయం'],
+  love: ['love', 'grace', 'mercy', 'forgive', 'ప్రేమ', 'కృప', 'దయ', 'క్షమ']
+};
+
+const MOOD_PRAYERS = {
+  anxiety: {
+    en: '🙏 Lord Jesus, quiet every anxious thought in my heart right now. Remind me that You hold my future and cover me with Your perfect peace that passes all understanding. Amen.',
+    te: '🙏 ప్రియమైన యేసు ప్రభువా, ఈ క్షణంలో నా హృదయంలోని భయాన్ని, ఆందోళనను తొలగించుము. నా భవిష్యత్తు నీ చేతుల్లో ఉందని నాకు గుర్తుచేసి, సమస్త జ్ఞానానికి మించిన నీ సమాధానంతో నన్ను నింపుము. ఆమెన్.'
+  },
+  study: {
+    en: '🙏 Heavenly Father, bless my mind with clarity, sharp memory, and steady focus as I study today. Help me work faithfully without pressure, trusting the results in Your hands. Amen.',
+    te: '🙏 పరలోకపు తండ్రీ, ఈరోజు నేను చదువుతున్నప్పుడు నా మనసుకు స్పష్టమైన జ్ఞానాన్ని, జ్ఞాపకశక్తిని, స్థిరమైన ఏకాగ్రతను దయచేయుము. ఒత్తిడి లేకుండా నిబద్ధతతో చదివే కృపనిమ్ము. ఆమెన్.'
+  },
+  strength: {
+    en: '🙏 Almighty God, renew my strength today. Lift my spirit where I feel tired, and let Your power work gently through every task ahead of me. Amen.',
+    te: '🙏 సర్వశక్తిమంతుడైన దేవా, అలసిపోయిన నా శరీరానికి, మనసుకు నూతన బలాన్ని దయచేయుము. నా ముందున్న ప్రతి పనిలో నీ శక్తి నాకు తోడుగా ఉండును గాక. ఆమెన్.'
+  },
+  gratitude: {
+    en: '🙏 Gracious Father, thank You for Your faithfulness, breath, protection, and every unseen blessing You have poured into my life today. All glory belongs to You. Amen.',
+    te: '🙏 కృపగల తండ్రీ, ఈరోజు నువ్వు నాకు అనుగ్రహించిన జీవానికి, కాపుదలకు, ప్రతి ఆశీర్వాదానికి హృదయపూర్వక వందనాలు. సమస్త మహిమ నీకే కలుగును గాక. ఆమెన్.'
+  },
+  night: {
+    en: '🙏 Dear Lord, thank You for carrying me through today. I place every unfinished task and tomorrow’s plans into Your hands. Grant me deep, peaceful rest tonight. Amen.',
+    te: '🙏 ప్రియమైన ప్రభువా, ఈరోజంతా నన్ను కాపాడినందుకు వందనాలు. రేపటి ప్రణాళికలన్నింటినీ నీ చేతుల్లో అప్పగిస్తున్నాను. ఈ రాత్రి నాకు ప్రశాంతమైన నిద్రను దయచేయుము. ఆమెన్.'
+  },
+  default: {
+    en: '🙏 Dear Lord, fill this moment with Your peace, sharpen my mind, and guide every step I take today. Amen.',
+    te: '🙏 ప్రియమైన ప్రభువా, ఈ క్షణంలో నాకు శాంతిని, స్పష్టమైన జ్ఞానాన్ని, బలాన్ని దయచేయుము. నా ప్రతి అడుగును నీవే నడిపించుము. ఆమెన్.'
+  }
+};
+
+function detectTopicKey(text) {
+  const lower = String(text || '').toLowerCase();
+  for (const [topic, words] of Object.entries(TOPIC_ALIASES)) {
+    if (words.some((w) => lower.includes(w))) return topic;
+  }
+  return '';
+}
+
+function readPrayers() {
+  const list = readJsonLS(PRAYERS_KEY, []);
+  return Array.isArray(list) ? list : [];
+}
+
+function writePrayers(list) {
+  writeJsonLS(PRAYERS_KEY, list);
+}
+
+function addPrayerRequest(rawText) {
+  const clean = String(rawText || '').trim();
+  if (!clean) return null;
+  const list = readPrayers();
+  const item = {
+    id: `pray_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    text: clean,
+    title: clean,
+    answered: false,
+    createdAt: new Date().toISOString()
+  };
+  list.unshift(item);
+  writePrayers(list);
+  return item;
+}
+
+function markPrayerAnswered(query) {
+  const q = String(query || '').toLowerCase().trim();
+  const list = readPrayers();
+  const idx = list.findIndex((p) => !p.answered && `${p.text || ''} ${p.title || ''}`.toLowerCase().includes(q));
+  if (idx === -1) return null;
+  list[idx] = { ...list[idx], answered: true, answeredAt: new Date().toISOString() };
+  writePrayers(list);
+  return list[idx];
+}
+
+async function findBestVerse(ctx, { topic = '', query = '', isTe = false } = {}) {
+  const all = ctx?.db ? await ctx.db.getAll(ctx.STORES.VERSES).catch(() => []) : [];
+  let pool = (all || []).filter((v) => (v.lang === 'te') === Boolean(isTe));
+  if (!pool.length) pool = all || [];
+  if (!pool.length) {
+    return isTe
+      ? { reference: 'కీర్తనలు 23:1', text: 'యెహోవా నా కాపరి; నాకు లేమి కలుగదు.' }
+      : { reference: 'Psalm 23:1 (KJV)', text: 'The LORD is my shepherd; I shall not want.' };
+  }
+
+  const searchTerms = [];
+  if (topic && TOPIC_ALIASES[topic]) searchTerms.push(...TOPIC_ALIASES[topic]);
+  if (query) {
+    String(query)
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((w) => w.length > 2)
+      .forEach((w) => searchTerms.push(w));
+  }
+
+  if (searchTerms.length) {
+    const scored = pool
+      .map((v) => {
+        const hay = `${v.reference || ''} ${v.text || ''} ${(v.moodTags || []).join(' ')}`.toLowerCase();
+        let score = 0;
+        for (const t of searchTerms) {
+          if (hay.includes(t)) score += 1;
+        }
+        return { v, score };
+      })
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score);
+
+    if (scored.length) {
+      const topSlice = scored.slice(0, Math.min(4, scored.length));
+      return topSlice[Math.floor(Math.random() * topSlice.length)].v;
+    }
+
+    // MiniLM semantic fallback when lexical finds no direct match
+    if (neural.ready && query) {
+      const sem = await postWorkerRpc('search', { query, kind: 'verse', topK: 3 }, 3500);
+      if (Array.isArray(sem?.results) && sem.results.length && sem.results[0].score >= 0.3) {
+        const vid = String(sem.results[0].id || '').replace(/^verse:/, '');
+        const hit = all.find((x) => x.id === vid);
+        if (hit) return hit;
+      }
+    }
+  }
+
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+
+async function findBestStory(ctx, { query = '', isTe = false } = {}) {
+  const all = ctx?.db ? await ctx.db.getAll(ctx.STORES.STORIES).catch(() => []) : [];
+  let pool = (all || []).filter((s) => (s.lang === 'te') === Boolean(isTe));
+  if (!pool.length) pool = all || [];
+  if (!pool.length) return null;
+
+  if (query) {
+    const q = String(query).toLowerCase().trim();
+    const hit = pool.find((s) => `${s.title || ''} ${s.reference || ''} ${s.takeaway || ''} ${(s.moodTags || []).join(' ')}`.toLowerCase().includes(q));
+    if (hit) return hit;
+    if (neural.ready) {
+      const sem = await postWorkerRpc('search', { query: q, kind: 'story', topK: 2 }, 3500);
+      if (Array.isArray(sem?.results) && sem.results.length && sem.results[0].score >= 0.3) {
+        const sid = String(sem.results[0].id || '').replace(/^story:/, '');
+        const semHit = all.find((x) => x.id === sid);
+        if (semHit) return semHit;
+      }
+    }
+  }
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+
+/* ============================================================
+   3. SCHEDULE ASSISTANT & ENHANCED DIARY SEARCH HELPERS
+   ============================================================ */
+function getTodaysSlots(ctx) {
+  const slots = Array.isArray(ctx?.slots) ? ctx.slots : [];
+  const todayKey = WEEKDAYS[new Date().getDay()];
+  return slots
+    .filter((s) => Array.isArray(s.repeatDays) && s.repeatDays.includes(todayKey) && s.startTime)
+    .sort((a, b) => a.startTime.localeCompare(b.startTime));
+}
+
+function buildWhatsNextReply(ctx, isTe) {
+  const todays = getTodaysSlots(ctx);
+  if (!todays.length) {
+    return isTe
+      ? '📅 ఈరోజు మీ షెడ్యూల్‌లో ఇంకా స్లాట్లు లేవు. Today ట్యాబ్‌లో కొత్త స్లాట్ యాడ్ చేయండి లేదా “4 pm కి Study స్లాట్ పెట్టు” అని చెప్పండి.'
+      : '📅 You have no routine slots scheduled for today yet. Tap + New Slot in Today or say “Add slot Study at 4 pm”.';
+  }
+  const now = new Date();
+  const nowMins = now.getHours() * 60 + now.getMinutes();
+  let currentSlot = null;
+  let nextSlot = null;
+
+  for (const s of todays) {
+    const st = toMinutes(s.startTime);
+    const en = s.endTime ? toMinutes(s.endTime) : st + 45;
+    if (nowMins >= st && nowMins < en) currentSlot = { slot: s, minsLeft: en - nowMins };
+    else if (nowMins < st && !nextSlot) nextSlot = { slot: s, minsUntil: st - nowMins };
+  }
+
+  const lines = [];
+  if (currentSlot) {
+    lines.push(
+      isTe
+        ? `🟢 ఇప్పుడు జరుగుతోంది: ${currentSlot.slot.name} (${formatTime12h(currentSlot.slot.startTime)} — ఇంకా ${formatDurationShort(currentSlot.minsLeft, true)} మిగిలింది)`
+        : `🟢 Happening right now: ${currentSlot.slot.name} (${formatTime12h(currentSlot.slot.startTime)} — ${formatDurationShort(currentSlot.minsLeft)} left)`
+    );
+  }
+  if (nextSlot) {
+    lines.push(
+      isTe
+        ? `⏭️ తర్వాతి స్లాట్: ${nextSlot.slot.name} — ${formatTime12h(nextSlot.slot.startTime)} (${formatDurationShort(nextSlot.minsUntil, true)} లో మొదలవుతుంది)`
+        : `⏭️ Up next: ${nextSlot.slot.name} at ${formatTime12h(nextSlot.slot.startTime)} (starts in ${formatDurationShort(nextSlot.minsUntil)})`
+    );
+  }
+  if (!currentSlot && !nextSlot) {
+    return isTe
+      ? '🌙 ఈరోజు షెడ్యూల్ చేసిన స్లాట్లన్నీ పూర్తయ్యాయి! ప్రశాంతంగా విశ్రాంతి తీసుకోండి.'
+      : '🌙 All of your scheduled slots for today are done! Great work — take a peaceful rest.';
+  }
+  return lines.join('\n');
+}
+
+function buildFreeTimeReply(ctx, isTe) {
+  const todays = getTodaysSlots(ctx);
+  const now = new Date();
+  const nowMins = now.getHours() * 60 + now.getMinutes();
+  const dayStart = Math.max(nowMins, 6 * 60);
+  const dayEnd = 22 * 60;
+
+  if (dayStart >= dayEnd) {
+    return isTe
+      ? '🌙 ఇప్పటికే రాత్రి 10 దాటింది — ఇప్పుడు విశ్రాంతి తీసుకునే సమయం!'
+      : '🌙 It is already past 10:00 PM — time to wind down and rest!';
+  }
+
+  const busy = todays
+    .map((s) => {
+      const st = toMinutes(s.startTime);
+      const en = s.endTime ? toMinutes(s.endTime) : st + 45;
+      return { start: st, end: Math.max(st + 15, en) };
+    })
+    .filter((b) => b.end > dayStart && b.start < dayEnd)
+    .sort((a, b) => a.start - b.start);
+
+  const gaps = [];
+  let cursor = dayStart;
+  for (const b of busy) {
+    if (b.start - cursor >= 25) {
+      gaps.push({ start: cursor, end: b.start, dur: b.start - cursor });
+    }
+    cursor = Math.max(cursor, b.end);
+  }
+  if (dayEnd - cursor >= 25) {
+    gaps.push({ start: cursor, end: dayEnd, dur: dayEnd - cursor });
+  }
+
+  if (!gaps.length) {
+    return isTe
+      ? '📅 ఈరోజు రాత్రి 10 గంటల వరకు మీ షెడ్యూల్ పూర్తిగా నిండి ఉంది!'
+      : '📅 Your schedule is packed all the way until 10:00 PM today!';
+  }
+
+  const lines = gaps
+    .slice(0, 5)
+    .map((g) => `• ${minsToTime12h(g.start)} – ${minsToTime12h(g.end)} (${formatDurationShort(g.dur, isTe)})`)
+    .join('\n');
+  return isTe
+    ? `🕒 ఈరోజు మీకు అందుబాటులో ఉన్న ఖాళీ సమయాలు:\n${lines}`
+    : `🕒 Your open free-time windows left today:\n${lines}`;
+}
+
+function buildRemainingSlotsReply(ctx, isTe) {
+  const todays = getTodaysSlots(ctx);
+  const todayStr = toLocalDateStr();
+  const checksMap = readJsonLS(SLOT_CHECKS_KEY, {});
+  const doneIds = new Set(Array.isArray(checksMap[todayStr]) ? checksMap[todayStr] : []);
+  const remaining = todays.filter((s) => !doneIds.has(s.id));
+
+  if (!todays.length) {
+    return isTe ? '📅 ఈరోజు స్లాట్లు ఏవీ షెడ్యూల్ చేయలేదు.' : '📅 No slots are scheduled for today.';
+  }
+  if (!remaining.length) {
+    return isTe
+      ? `🎉 అద్భుతం! ఈరోజు ఉన్న ${todays.length} స్లాట్లన్నీ పూర్తి చేశారు!`
+      : `🎉 Amazing! You have completed all ${todays.length} slots scheduled for today!`;
+  }
+  const lines = remaining.slice(0, 7).map((s) => `• ${formatTime12h(s.startTime)} — ${s.name}`).join('\n');
+  return isTe
+    ? `📋 ఈరోజు ఇంకా పూర్తి చేయాల్సిన స్లాట్లు (${remaining.length}/${todays.length}):\n${lines}`
+    : `📋 Remaining uncompleted slots today (${remaining.length}/${todays.length}):\n${lines}`;
+}
+
+async function performEnhancedDiarySearch(ctx, rawQuery, isTe) {
+  if (!ctx?.db) return null;
+  const all = (await ctx.db.getAll(ctx.STORES.DIARY_ENTRIES).catch(() => [])) || [];
+  if (!all.length) {
+    return isTe
+      ? '📖 మీ డైరీ బుక్‌లో ఇంకా ఎంట్రీలు లేవు. Diary ట్యాబ్‌లో 🎙️ Dictate నొక్కి మీ మొదటి ఎంట్రీ సేవ్ చేయండి!'
+      : '📖 Your Diary Book has no entries yet. Open Diary → 🎙️ Dictate to save your first reflection!';
+  }
+
+  const q = String(rawQuery || '').trim();
+  const lower = q.toLowerCase();
+  const now = new Date();
+  let hits = [];
+  let label = q;
+
+  if (/^(today|ఈరోజు)$/i.test(lower)) {
+    const ds = toLocalDateStr(now);
+    hits = all.filter((e) => e.date === ds);
+    label = isTe ? 'ఈరోజు' : 'today';
+  } else if (/^(yesterday|నిన్న)$/i.test(lower)) {
+    const y = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    const ds = toLocalDateStr(y);
+    hits = all.filter((e) => e.date === ds);
+    label = isTe ? 'నిన్న' : 'yesterday';
+  } else if (/^(last week|this week|past 7 days|ఈ వారం|గత వారం)$/i.test(lower)) {
+    const valid = new Set();
+    for (let i = 0; i < 7; i++) {
+      valid.add(toLocalDateStr(new Date(now.getFullYear(), now.getMonth(), now.getDate() - i)));
+    }
+    hits = all.filter((e) => valid.has(e.date));
+    label = isTe ? 'గత 7 రోజులు' : 'the last 7 days';
+  } else if (/^\d{4}-\d{2}-\d{2}$/.test(lower)) {
+    hits = all.filter((e) => e.date === lower);
+  } else if (lower) {
+    const words = lower.split(/\s+/).filter((w) => w.length > 1);
+    hits = all.filter((e) => {
+      const hay = `${e.date || ''} ${e.passage || ''} ${e.message || ''} ${e.prayer || ''} ${e.notes || ''}`.toLowerCase();
+      if (hay.includes(lower)) return true;
+      return words.length > 1 && words.every((w) => hay.includes(w));
+    });
+
+    // MiniLM semantic diary boost
+    if (neural.ready && hits.length < 2) {
+      const sem = await postWorkerRpc('search', { query: q, kind: 'diary', topK: 3 }, 3500);
+      if (Array.isArray(sem?.results)) {
+        sem.results.forEach((r) => {
+          if (r.score >= 0.32 && String(r.id || '').startsWith('diary:')) {
+            const did = r.id.slice(6);
+            const found = all.find((x) => x.id === did);
+            if (found && !hits.some((h) => h.id === found.id)) hits.push(found);
+          }
+        });
+      }
+    }
+  } else {
+    hits = [...all].sort((a, b) => String(b.date || '').localeCompare(String(a.date || ''))).slice(0, 3);
+    label = isTe ? 'ఇటీవలి ఎంట్రీలు' : 'recent entries';
+  }
+
+  hits.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+  if (!hits.length) {
+    return isTe
+      ? `📖 “${label}” కి సరిపోయే డైరీ ఎంట్రీలు ఏవీ దొరకలేదు.`
+      : `📖 I didn't find any diary entries matching “${label}”.`;
+  }
+
+  const lines = hits
+    .slice(0, 4)
+    .map((e) => {
+      const head = e.passage ? `${e.date} (${e.passage})` : e.date || 'Entry';
+      const body = (e.message || e.prayer || e.notes || '').trim().slice(0, 110);
+      return `• ${head}: ${body}`;
+    })
+    .join('\n');
+
+  return isTe
+    ? `📖 డైరీలో ${hits.length} ఎంట్రీ${hits.length > 1 ? 'లు' : ''} దొరికాయి (${label}):\n${lines}`
+    : `📖 Found ${hits.length} diary ${hits.length === 1 ? 'entry' : 'entries'} (${label}):\n${lines}`;
+}
+
+/* ============================================================
+   4. APP ACTION EXECUTOR FOR EXISTING JONATHAN-BRAIN.JS (38+ INTENTS)
    ============================================================ */
 function buildAppActions() {
   return {
@@ -233,6 +692,7 @@ function buildAppActions() {
       const ctx = activeCtx;
       const time = o.time || '06:00';
       const label = o.label || 'Alarm';
+      const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
       try {
         const raw = localStorage.getItem('jonathan_alarms_v1');
         const list = raw ? JSON.parse(raw) : [];
@@ -241,7 +701,7 @@ function buildAppActions() {
           id: ctx?.db?.generateId ? ctx.db.generateId('alarm') : `alarm_${Date.now()}`,
           label,
           time,
-          repeatDays: Array.isArray(o.repeatDays) ? o.repeatDays : ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'],
+          repeatDays: Array.isArray(o.repeatDays) ? o.repeatDays : [...WEEKDAYS],
           enabled: true,
           challenge: o.challenge || 'math',
           difficulty: o.difficulty || 'medium',
@@ -254,19 +714,33 @@ function buildAppActions() {
           await window.JonathanModules.alarms.load(ctx);
         }
         if (ctx?.rerender) ctx.rerender();
-        return { ok: true, say: `⏰ Done! I set "${label}" for ${formatTime12h(time)}.` };
+        return {
+          ok: true,
+          say: isTe
+            ? `⏰ అయిపోయింది! ${formatTime12h(time)} కి “${label}” అలారం సెట్ చేశాను.`
+            : `⏰ Done! I set "${label}" for ${formatTime12h(time)}.`
+        };
       } catch (_) {
         return { ok: false };
       }
     },
-    async listAlarms() {
+    async listAlarms(o = {}) {
+      const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
       try {
         const raw = localStorage.getItem('jonathan_alarms_v1');
         const list = raw ? JSON.parse(raw) : [];
         const active = list.filter((a) => a.enabled);
-        if (!active.length) return { ok: true, say: 'You have no active alarms right now.' };
+        if (!active.length) {
+          return {
+            ok: true,
+            say: isTe ? '⏰ ప్రస్తుతం యాక్టివ్ అలారాలు ఏవీ లేవు.' : '⏰ You have no active alarms right now.'
+          };
+        }
         const lines = active.map((a) => `• ${formatTime12h(a.time)} — ${a.label || 'Alarm'}`).join('\n');
-        return { ok: true, say: `Your active alarms:\n${lines}` };
+        return {
+          ok: true,
+          say: isTe ? `⏰ మీ యాక్టివ్ అలారాలు:\n${lines}` : `⏰ Your active alarms:\n${lines}`
+        };
       } catch (_) {
         return { ok: false };
       }
@@ -274,15 +748,16 @@ function buildAppActions() {
     async addSlot(o = {}) {
       const ctx = activeCtx;
       if (!ctx?.db) return { ok: false };
+      const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
       const nowIso = new Date().toISOString();
       const rec = {
         id: ctx.db.generateId('slot'),
         name: (o.name || o.label || 'Routine Slot').trim(),
         startTime: o.time || o.startTime || '08:00',
         endTime: o.endTime || '',
-        repeatDays: Array.isArray(o.repeatDays) && o.repeatDays.length ? o.repeatDays : ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'],
+        repeatDays: Array.isArray(o.repeatDays) && o.repeatDays.length ? o.repeatDays : [...WEEKDAYS],
         notes: o.notes || '',
-        flags: { alarm: false, diary: false, timer: true, fullScreenReminder: Boolean(o.fullScreenReminder) },
+        flags: { alarm: false, diary: false, timer: true, fullScreenReminder: o.fullScreenReminder !== false },
         alarmConfig: { challenge: 'math', difficulty: 'medium', ringtoneMediaId: '' },
         reminderConfig: { soundType: 'ringtone', ringtoneMediaId: '' },
         createdAt: nowIso,
@@ -291,17 +766,32 @@ function buildAppActions() {
       await ctx.db.put(ctx.STORES.SLOTS, rec);
       if (ctx.refreshData) await ctx.refreshData();
       if (ctx.rerender) ctx.rerender();
-      return { ok: true, say: `📅 Added "${rec.name}" at ${formatTime12h(rec.startTime)} to your schedule.` };
+      return {
+        ok: true,
+        say: isTe
+          ? `📅 ${formatTime12h(rec.startTime)} కి “${rec.name}” స్లాట్‌ను (Full-Screen Ring తో) షెడ్యూల్‌లో యాడ్ చేశాను!`
+          : `📅 Added "${rec.name}" at ${formatTime12h(rec.startTime)} to your schedule (with Full-Screen Ring enabled).`
+      };
     },
-    async listSchedule() {
-      const slots = Array.isArray(activeCtx?.slots) ? activeCtx.slots : [];
-      if (!slots.length) return { ok: true, say: 'Your schedule has no slots yet.' };
-      const lines = slots.slice(0, 6).map((s) => `• ${formatTime12h(s.startTime)} — ${s.name}`).join('\n');
-      return { ok: true, say: `Here is your schedule:\n${lines}` };
+    async listSchedule(o = {}) {
+      const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
+      const slots = getTodaysSlots(activeCtx);
+      if (!slots.length) {
+        return {
+          ok: true,
+          say: isTe ? '📅 ఈరోజు మీ షెడ్యూల్‌లో స్లాట్లు ఏవీ లేవు.' : '📅 Your schedule has no slots for today yet.'
+        };
+      }
+      const lines = slots.slice(0, 7).map((s) => `• ${formatTime12h(s.startTime)} — ${s.name}`).join('\n');
+      return {
+        ok: true,
+        say: isTe ? `📅 ఈరోజు మీ షెడ్యూల్:\n${lines}` : `📅 Here is your schedule for today:\n${lines}`
+      };
     },
     async addDiaryEntry(o = {}) {
       const ctx = activeCtx;
       if (!ctx?.db) return { ok: false };
+      const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
       const nowIso = new Date().toISOString();
       const rec = {
         id: ctx.db.generateId('diary'),
@@ -316,92 +806,72 @@ function buildAppActions() {
       await ctx.db.put(ctx.STORES.DIARY_ENTRIES, rec);
       if (ctx.refreshData) await ctx.refreshData();
       if (ctx.rerender) ctx.rerender();
-      return { ok: true, say: '📖 Saved that to your Diary Book!' };
+      return {
+        ok: true,
+        say: isTe ? '📖 మీ డైరీ బుక్‌లో సేవ్ చేశాను!' : '📖 Saved that to your Diary Book!'
+      };
     },
     async searchDiary(o = {}) {
-      const ctx = activeCtx;
-      if (!ctx?.db) return { ok: false };
-      const all = await ctx.db.getAll(ctx.STORES.DIARY_ENTRIES);
-      const kw = String(o.keyword || o.query || '').toLowerCase();
-      const targetDate = o.date ? toLocalDateStr(o.date) : '';
-      const hits = (all || []).filter((e) => {
-        if (targetDate && e.date === targetDate) return true;
-        if (kw) {
-          const hay = `${e.passage || ''} ${e.message || ''} ${e.prayer || ''} ${e.notes || ''}`.toLowerCase();
-          return hay.includes(kw);
-        }
-        return false;
-      });
-      if (ctx?.switchTab) ctx.switchTab('diary');
-      if (!hits.length) {
-        return { ok: true, say: `I didn't find any diary entries matching ${kw ? `"${kw}"` : targetDate}.` };
-      }
-      const preview = hits
-        .slice(0, 3)
-        .map((e) => `• ${e.date || 'Entry'}: ${(e.passage || e.message || e.prayer || '').slice(0, 90)}`)
-        .join('\n');
-      return { ok: true, say: `Found ${hits.length} diary ${hits.length === 1 ? 'entry' : 'entries'}:\n${preview}` };
+      const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
+      const reply = await performEnhancedDiarySearch(activeCtx, o.keyword || o.query || (o.date ? toLocalDateStr(o.date) : ''), isTe);
+      return { ok: true, say: reply || '' };
     },
     async getVerse(o = {}) {
-      const ctx = activeCtx;
-      const all = ctx?.db ? await ctx.db.getAll(ctx.STORES.VERSES) : [];
-      const wantTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
-      let pool = (all || []).filter((v) => (v.lang === 'te') === wantTe);
-      if (!pool.length) pool = all || [];
-      if (o.mood || o.topic) {
-        const kw = String(o.mood || o.topic).toLowerCase();
-        const tagged = pool.filter((v) =>
-          (v.moodTags || []).some((t) => t.toLowerCase().includes(kw)) ||
-          `${v.text || ''} ${v.reference || ''}`.toLowerCase().includes(kw)
-        );
-        if (tagged.length) pool = tagged;
-      }
-      if (!pool.length) {
-        return { ok: true, say: '“The LORD is my shepherd; I shall not want.” — Psalm 23:1' };
-      }
-      const v = pool[Math.floor(Math.random() * pool.length)];
+      const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
+      const v = await findBestVerse(activeCtx, { topic: o.mood || '', query: o.topic || '', isTe });
+      sessionCtx.lastVerse = v;
       return { ok: true, say: `✨ “${v.text}”\n— ${v.reference}` };
     },
     async getStory(o = {}) {
-      const ctx = activeCtx;
-      const all = ctx?.db ? await ctx.db.getAll(ctx.STORES.STORIES) : [];
-      const wantTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
-      let pool = (all || []).filter((s) => (s.lang === 'te') === wantTe);
-      if (!pool.length) pool = all || [];
-      if (!pool.length) {
-        return { ok: true, say: 'Open the Word tab to explore all built-in English & Telugu Bible stories.' };
+      const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
+      const st = await findBestStory(activeCtx, { query: o.topic || '', isTe });
+      if (!st) {
+        return {
+          ok: true,
+          say: isTe
+            ? '📖 బైబిల్ కథలన్నీ చదవడానికి Word ట్యాబ్ ఓపెన్ చేయండి.'
+            : '📖 Open the Word tab to explore all built-in English & Telugu Bible stories.'
+        };
       }
-      const st = pool[Math.floor(Math.random() * pool.length)];
-      const body = String(st.text || '').slice(0, 420);
-      return { ok: true, say: `📖 ${st.title}${st.reference ? ` (${st.reference})` : ''}\n\n${body}${st.takeaway ? `\n\n💡 Takeaway: ${st.takeaway}` : ''}` };
+      const body = String(st.text || '').slice(0, 440);
+      const takeawayLbl = isTe ? '💡 సందేశం' : '💡 Takeaway';
+      return {
+        ok: true,
+        say: `📖 ${st.title}${st.reference ? ` (${st.reference})` : ''}\n\n${body}${st.takeaway ? `\n\n${takeawayLbl}: ${st.takeaway}` : ''}`
+      };
     },
     async getJoke(o = {}) {
-      const wantTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
-      const ext = window.JonathanContent?.getJokes?.(wantTe ? 'te' : 'en');
+      const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
+      const ext = window.JonathanContent?.getJokes?.(isTe ? 'te' : 'en');
       if (Array.isArray(ext) && ext.length) {
         const pick = ext[Math.floor(Math.random() * ext.length)];
         return { ok: true, say: `😄 ${typeof pick === 'string' ? pick : pick.text}` };
       }
-      const fallbackEn = [
-        'Why did the electrical engineer stay calm during the storm? Because he knew how to stay grounded!',
-        'Why did Noah bring two mosquitoes on the ark? Honestly, I still wonder too!',
-        'What kind of car did the apostles drive? A Honda — because they were all in one Accord!'
-      ];
-      return { ok: true, say: `😄 ${fallbackEn[Math.floor(Math.random() * fallbackEn.length)]}` };
+      const fallback = isTe
+        ? [
+            'ఒక స్టూడెంట్ అలారం పెట్టి మళ్లీ ఆపేశాడు... ఎందుకంటే "కలలోనే రివిజన్ పూర్తి చేద్దాం" అనుకున్నాడట!',
+            'ఎలక్ట్రికల్ ఇంజనీర్ ఎప్పుడూ ఎందుకు ప్రశాంతంగా ఉంటాడు? ఎందుకంటే అతనికి గ్రౌండింగ్ బాగా తెలుసు కాబట్టి!',
+            'మొబైల్ బ్యాటరీ 1% లో ఉన్నప్పుడు మనిషి పరుగెత్తే వేగం ముందు ఏ రన్నర్ కూడా నిలబడలేడు!'
+          ]
+        : [
+            'Why did the electrical engineer stay calm during the storm? Because he knew how to stay grounded!',
+            'Why did Noah bring two mosquitoes on the ark? Honestly, I still wonder too!',
+            'What kind of car did the apostles drive? A Honda — because they were all in one Accord!'
+          ];
+      return { ok: true, say: `😄 ${fallback[Math.floor(Math.random() * fallback.length)]}` };
     },
     async getPrayer(o = {}) {
-      const wantTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
-      const ext = window.JonathanContent?.getShortPrayers?.(wantTe ? 'te' : 'en');
+      const isTe = Boolean(o.telugu || window.JonathanLang?.isTeluguContent?.());
+      const topic = o.topic || '';
+      if (topic && MOOD_PRAYERS[topic]) {
+        return { ok: true, say: MOOD_PRAYERS[topic][isTe ? 'te' : 'en'] };
+      }
+      const ext = window.JonathanContent?.getShortPrayers?.(isTe ? 'te' : 'en');
       if (Array.isArray(ext) && ext.length) {
         const p = ext[Math.floor(Math.random() * ext.length)];
         return { ok: true, say: `🙏 ${typeof p === 'string' ? p : p.text}` };
       }
-      return {
-        ok: true,
-        say: wantTe
-          ? '🙏 ప్రియమైన ప్రభువా, ఈ క్షణంలో నాకు శాంతిని, స్పష్టమైన జ్ఞానాన్ని, బలాన్ని దయచేయుము. ఆమెన్.'
-          : '🙏 Dear Lord, fill this moment with Your peace, sharpen my mind, and guide every step I take today. Amen.'
-      };
+      return { ok: true, say: MOOD_PRAYERS.default[isTe ? 'te' : 'en'] };
     },
     async openTab(tabId) {
       if (activeCtx?.switchTab) activeCtx.switchTab(tabId);
@@ -429,49 +899,68 @@ async function ensureBrainCore() {
 }
 
 /* ============================================================
-   3. v3.4 COMPANION INTENTS (MEMORY, GOALS, SUMMARIES, VAULT, CONTEXT)
+   5. v3.5 BILINGUAL COMPANION INTENTS
+      (MEMORY, GOALS, SUMMARIES, VAULT, BIBLE, PRAYER, SCHEDULE, DIARY)
    ============================================================ */
-async function handleCompanionIntents(rawText, ctx) {
+async function handleUpgradedIntents(rawText, ctx) {
   const text = String(rawText || '').trim();
   const lower = text.toLowerCase();
+  const isTe = detectTelugu(text);
   const comp = window.JonathanModules?.companion;
-  if (!comp) return null;
-  const isTe = hasTelugu(text) || Boolean(window.JonathanLang?.isTeluguContent?.());
+  const actions = buildAppActions();
 
-  // A) CONTEXTUAL FOLLOW-UPS ("remember that", "save that to vault")
-  if (/^(remember that|save that to memory|keep that in mind)\b/i.test(lower) && sessionCtx.lastBotReply) {
+  /* --- A) CONTEXTUAL FOLLOW-UPS --- */
+  if (/^(remember that|save that to memory|keep that in mind|దీన్ని గుర్తుంచుకో|అది గుర్తుంచుకో)\b/i.test(lower) && sessionCtx.lastBotReply && comp) {
     comp.addMemory(sessionCtx.lastBotReply.slice(0, 220), 'personal', false);
     refreshSemanticIndex(ctx);
     return {
       intent: 'memory_save',
-      reply: '🧠 Got it — I saved my previous note into your private Local Memory.',
-      quickReplies: ['Show my memories', 'Daily summary', 'Give me a verse']
+      reply: isTe
+        ? '🧠 సరే! నా మునుపటి మాటను మీ లోకల్ మెమరీలో భద్రపరిచాను.'
+        : '🧠 Got it — I saved my previous note into your private Local Memory.',
+      quickReplies: getQuickChips(isTe)
     };
   }
-  if (/^(save that to (my )?vault|save that note)\b/i.test(lower) && sessionCtx.lastBotReply) {
+
+  if (/^(save (that|this)( verse)? to (my )?vault|save that note|దీన్ని వాల్ట్‌లో సేవ్ చేయి)\b/i.test(lower) && sessionCtx.lastBotReply && comp) {
     comp.saveVaultNote({
-      title: `Saved from Jonathan (${toLocalDateStr()})`,
+      title: sessionCtx.lastVerse?.reference || `Saved from Jonathan (${toLocalDateStr()})`,
       content: sessionCtx.lastBotReply,
-      category: 'life',
+      category: sessionCtx.lastVerse ? 'bible' : 'life',
       tags: ['jonathan']
     });
     refreshSemanticIndex(ctx);
     return {
       intent: 'vault_save',
-      reply: '📚 Saved that straight into your Knowledge Vault!',
-      quickReplies: ['Open vault', 'Daily summary']
+      reply: isTe
+        ? '📚 దాన్ని నేరుగా మీ నాలెడ్జ్ వాల్ట్‌లో సేవ్ చేశాను!'
+        : '📚 Saved that straight into your Knowledge Vault!',
+      quickReplies: getQuickChips(isTe)
     };
   }
 
-  // B) SAVE MEMORY ("remember that ...", "remember ...", "గుర్తుంచుకో ...")
-  const memSaveMatch = text.match(/^(?:please\s+)?(?:remember(?:\s+that)?|don'?t\s+forget(?:\s+that)?|note\s+in\s+memory(?:\s+that)?|గుర్తుంచుకో|గుర్తుపెట్టుకో)[:\s,-]+(.+)$/i);
-  if (memSaveMatch && memSaveMatch[1].trim().length > 2) {
+  if (/^(save (that|this)( verse)? to (my )?diary|log that to diary|దీన్ని డైరీలో సేవ్ చేయి)\b/i.test(lower) && sessionCtx.lastBotReply) {
+    const r = await actions.addDiaryEntry({
+      passage: sessionCtx.lastVerse?.reference || '',
+      text: sessionCtx.lastBotReply,
+      telugu: isTe
+    });
+    return {
+      intent: 'diary_save',
+      reply: r.say,
+      quickReplies: getQuickChips(isTe, 'bible')
+    };
+  }
+
+  /* --- B) LOCAL MEMORY --- */
+  const memSaveMatch = text.match(/^(?:please\s+)?(?:remember(?:\s+that)?|don'?t\s+forget(?:\s+that)?|note\s+in\s+memory(?:\s+that)?|గుర్తుంచుకో|గుర్తుపెట్టుకో|gurtunchuko|gurthunchuko)[:\s,-]+(.+)$/i);
+  if (memSaveMatch && memSaveMatch[1].trim().length > 2 && comp) {
     const fact = memSaveMatch[1].trim();
-    const cat = /exam|gate|study|syllabus|test|book|class/i.test(fact)
+    const cat = /exam|gate|study|syllabus|test|book|class|చదువు|పరీక్ష/i.test(fact)
       ? 'study'
-      : /pray|bible|church|jesus|god|verse/i.test(fact)
+      : /pray|bible|church|jesus|god|verse|ప్రార్థన|బైబిల్|దేవుడు/i.test(fact)
       ? 'faith'
-      : /prefer|like|love|favorite|always|never/i.test(fact)
+      : /prefer|like|love|favorite|always|never|ఇష్టం/i.test(fact)
       ? 'preference'
       : 'personal';
     comp.addMemory(fact, cat, false);
@@ -479,130 +968,126 @@ async function handleCompanionIntents(rawText, ctx) {
     return {
       intent: 'memory_save',
       reply: isTe
-        ? `🧠 గుర్తుంచుకున్నాను: “${fact}” (మీ ఫోన్‌లోనే సురక్షితంగా సేవ్ చేశాను).`
-        : `🧠 Saved to your local memory: “${fact}”. You can view or edit it anytime under More → Companion Hub → Memory.`,
-      quickReplies: ['Show my memories', 'Open memory', 'Daily summary']
+        ? `🧠 గుర్తుంచుకున్నాను: “${fact}” (మీ ఫోన్‌లోనే ప్రైవేట్‌గా సేవ్ చేశాను).`
+        : `🧠 Saved to your local memory: “${fact}”. You can view or edit it anytime under More → Companion → Memory.`,
+      quickReplies: isTe ? ['నా మెమరీస్ చూపించు', 'ఈరోజు సారాంశం'] : ['Show my memories', 'Open memory', 'Daily summary']
     };
   }
 
-  // C) FORGET MEMORY
-  const memForgetMatch = text.match(/^(?:please\s+)?(?:forget(?:\s+about)?|delete\s+memory(?:\s+about)?|remove\s+memory(?:\s+about)?)[:\s,-]+(.+)$/i);
-  if (memForgetMatch && memForgetMatch[1].trim()) {
+  const memForgetMatch = text.match(/^(?:please\s+)?(?:forget(?:\s+about)?|delete\s+memory(?:\s+about)?|remove\s+memory(?:\s+about)?|మర్చిపో)[:\s,-]+(.+)$/i);
+  if (memForgetMatch && memForgetMatch[1].trim() && comp) {
     const removed = comp.deleteMemory(memForgetMatch[1].trim());
     return {
       intent: 'memory_delete',
       reply: removed
-        ? `🗑️ Forgot that memory: “${removed.text}”.`
-        : `I couldn't find a saved memory matching “${memForgetMatch[1].trim()}”.`,
-      quickReplies: ['Show my memories']
+        ? (isTe ? `🗑️ ఆ మెమరీని తొలగించాను: “${removed.text}”.` : `🗑️ Forgot that memory: “${removed.text}”.`)
+        : (isTe ? `“${memForgetMatch[1].trim()}” కి సరిపోయే మెమరీ దొరకలేదు.` : `I couldn't find a saved memory matching “${memForgetMatch[1].trim()}”.`),
+      quickReplies: getQuickChips(isTe)
     };
   }
 
-  // D) RECALL / LIST MEMORIES
-  if (/(what do you remember|show (my )?memor|list (my )?memor|my memories|open memory)/i.test(lower)) {
+  if (/(what do you remember|show (my )?memor|list (my )?memor|my memories|open memory|నా మెమరీ|ఏం గుర్తుంది|గుర్తున్న విషయాలు)/i.test(lower) && comp) {
     const qMatch = text.match(/remember\s+about\s+(.+)/i);
     const list = qMatch ? comp.searchMemories(qMatch[1]) : comp.listMemories();
-    if (/open memory/i.test(lower) && ctx?.openCompanionHub) {
-      ctx.openCompanionHub('memory');
-    }
+    if (/open memory/i.test(lower) && ctx?.openCompanionHub) ctx.openCompanionHub('memory');
     if (!list.length) {
       return {
         intent: 'memory_list',
-        reply: qMatch
-          ? `I don't have any saved memory about “${qMatch[1].trim()}” yet. Say “Remember that ...” anytime!`
-          : 'Your Local Memory is empty right now. Try saying “Remember that my GATE exam is in February”.',
-        quickReplies: ['Open memory', 'Daily summary']
+        reply: isTe
+          ? '🧠 మీ లోకల్ మెమరీ ప్రస్తుతం ఖాళీగా ఉంది. “గుర్తుంచుకో: ...” అని ఏదైనా చెప్పి సేవ్ చేయవచ్చు!'
+          : '🧠 Your Local Memory is empty right now. Try saying “Remember that my GATE exam is in February”.',
+        quickReplies: getQuickChips(isTe)
       };
     }
     const preview = list.slice(0, 6).map((m) => `• ${m.pinned ? '📌 ' : ''}${m.text}`).join('\n');
     return {
       intent: 'memory_list',
-      reply: `🧠 Here is what I remember (${list.length}):\n${preview}`,
-      quickReplies: ['Open memory', 'Daily summary']
+      reply: isTe ? `🧠 నాకు గుర్తున్న మీ విషయాలు (${list.length}):\n${preview}` : `🧠 Here is what I remember (${list.length}):\n${preview}`,
+      quickReplies: isTe ? ['ఈరోజు సారాంశం', 'నా లక్ష్యాలు'] : ['Open memory', 'Daily summary']
     };
   }
 
-  // E) DAILY & WEEKLY SUMMARIES
-  if (/(weekly summary|week summary|how was my week|last 7 days|ఈ వారం సారాంశం|వారం రిపోర్ట్)/i.test(lower)) {
-    const summaryText = comp.buildSpokenSummaryText('week', ctx);
+  /* --- C) DAILY & WEEKLY SUMMARIES --- */
+  if (/(weekly summary|week summary|how was my week|last 7 days|ఈ వారం సారాంశం|వారం రిపోర్ట్|వారం సారాంశం)/i.test(lower) && comp) {
     return {
       intent: 'summary_week',
-      reply: `📊 ${summaryText}`,
-      quickReplies: ['Daily summary', 'Show my goals', 'Open summary']
-    };
-  }
-  if (/(daily summary|today'?s? summary|how was my day|my progress today|ఈరోజు సారాంశం|ఓపెన్ సమ్మరీ|open summary)/i.test(lower)) {
-    if (/open summary/i.test(lower) && ctx?.openCompanionHub) {
-      ctx.openCompanionHub('summary');
-    }
-    const summaryText = comp.buildSpokenSummaryText('today', ctx);
-    return {
-      intent: 'summary_today',
-      reply: `📊 ${summaryText}`,
-      quickReplies: ['Weekly summary', 'Show my goals', 'Open summary']
+      reply: `📊 ${comp.buildSpokenSummaryText('week', ctx)}`,
+      quickReplies: isTe ? ['ఈరోజు సారాంశం', 'నా లక్ష్యాలు'] : ['Daily summary', 'Show my goals', 'Open summary']
     };
   }
 
-  // F) GOALS TRACKER INTENTS
-  const goalAddMatch = text.match(/^(?:add|create|set|new)\s+(?:a\s+)?goal[:\s,-]+(.+)$/i);
-  if (goalAddMatch && goalAddMatch[1].trim()) {
-    const rawGoal = goalAddMatch[1].trim();
-    const numMatch = rawGoal.match(/\b(\d+)\s+([a-zA-Z]+)\b/);
-    const target = numMatch ? Number(numMatch[1]) : 1;
-    const unit = numMatch ? numMatch[2] : 'steps';
-    const cat = /bible|pray|chapter|psalm|church/i.test(rawGoal)
-      ? 'faith'
-      : /run|walk|exercise|workout|water|sleep/i.test(rawGoal)
-      ? 'health'
-      : 'study';
-    const g = comp.addGoal({ title: rawGoal, category: cat, target, unit });
-    if (ctx?.rerender) ctx.rerender();
+  if (/(daily summary|today'?s? summary|how was my day|my progress today|ఈరోజు సారాంశం|నేటి సారాంశం|open summary|roju saramsam)/i.test(lower) && comp) {
+    if (/open summary/i.test(lower) && ctx?.openCompanionHub) ctx.openCompanionHub('summary');
     return {
-      intent: 'goal_add',
-      reply: `🎯 Goal added: “${g.title}” (Target: ${g.target} ${g.unit}). You can track it under More → Companion Hub → Goals.`,
-      quickReplies: ['Show my goals', 'Open goals', 'Daily summary']
+      intent: 'summary_today',
+      reply: `📊 ${comp.buildSpokenSummaryText('today', ctx)}`,
+      quickReplies: isTe ? ['ఈ వారం సారాంశం', 'నా లక్ష్యాలు'] : ['Weekly summary', 'Show my goals', 'Open summary']
     };
+  }
+
+  /* --- D) GOALS TRACKER --- */
+  const goalAddMatch = text.match(/^(?:add|create|set|new)\s+(?:a\s+)?goal[:\s,-]+(.+)$|^(?:లక్ష్యం\s+చేర్చు|కొత్త\s+లక్ష్యం)[:\s,-]+(.+)$/i);
+  if (goalAddMatch && comp) {
+    const rawGoal = (goalAddMatch[1] || goalAddMatch[2] || '').trim();
+    if (rawGoal) {
+      const numMatch = rawGoal.match(/\b(\d+)\s+([^\s]+)/);
+      const target = numMatch ? Number(numMatch[1]) : 1;
+      const unit = numMatch ? numMatch[2] : (isTe ? 'దశలు' : 'steps');
+      const cat = /bible|pray|chapter|psalm|church|బైబిల్|ప్రార్థన/i.test(rawGoal)
+        ? 'faith'
+        : /run|walk|exercise|workout|water|sleep|వ్యాయామం/i.test(rawGoal)
+        ? 'health'
+        : 'study';
+      const g = comp.addGoal({ title: rawGoal, category: cat, target, unit });
+      if (ctx?.rerender) ctx.rerender();
+      return {
+        intent: 'goal_add',
+        reply: isTe
+          ? `🎯 కొత్త లక్ష్యం సేవ్ చేశాను: “${g.title}” (${g.target} ${g.unit}).`
+          : `🎯 Goal added: “${g.title}” (Target: ${g.target} ${g.unit}).`,
+        quickReplies: isTe ? ['నా లక్ష్యాలు', 'ఈరోజు సారాంశం'] : ['Show my goals', 'Open goals', 'Daily summary']
+      };
+    }
   }
 
   const goalDoneMatch = text.match(/^(?:complete|finish|mark\s+done)\s+goal[:\s,-]+(.+)$/i);
-  if (goalDoneMatch && goalDoneMatch[1].trim()) {
+  if (goalDoneMatch && goalDoneMatch[1].trim() && comp) {
     const g = comp.updateGoalProgress(goalDoneMatch[1].trim(), 0, true);
     if (ctx?.rerender) ctx.rerender();
     return {
       intent: 'goal_complete',
       reply: g
-        ? `✅ Updated goal “${g.title}” — ${g.completed ? 'Completed!' : 'Reopened.'}`
-        : `I couldn't find a goal matching “${goalDoneMatch[1].trim()}”.`,
-      quickReplies: ['Show my goals']
+        ? (isTe ? `✅ లక్ష్యం అప్‌డేట్ చేశాను: “${g.title}”!` : `✅ Updated goal “${g.title}” — ${g.completed ? 'Completed!' : 'Reopened.'}`)
+        : (isTe ? 'ఆ పేరుతో లక్ష్యం దొరకలేదు.' : `I couldn't find a goal matching “${goalDoneMatch[1].trim()}”.`),
+      quickReplies: getQuickChips(isTe)
     };
   }
 
-  if (/(show (my )?goals|list (my )?goals|my goals|how are my goals|open goals)/i.test(lower)) {
-    if (/open goals/i.test(lower) && ctx?.openCompanionHub) {
-      ctx.openCompanionHub('goals');
-    }
+  if (/(show (my )?goals|list (my )?goals|my goals|how are my goals|open goals|నా లక్ష్యాలు|లక్ష్యాలు చూపించు)/i.test(lower) && comp) {
+    if (/open goals/i.test(lower) && ctx?.openCompanionHub) ctx.openCompanionHub('goals');
     const goals = comp.listGoals();
     if (!goals.length) {
       return {
         intent: 'goal_list',
-        reply: 'You have no goals added yet. Try saying “Add goal: Finish 10 GATE mock tests”.',
-        quickReplies: ['Open goals', 'Daily summary']
+        reply: isTe
+          ? '🎯 ఇంకా లక్ష్యాలు ఏవీ యాడ్ చేయలేదు. “కొత్త లక్ష్యం: 10 మాక్ టెస్టులు” అని చెప్పి మొదలుపెట్టండి!'
+          : '🎯 You have no goals added yet. Try saying “Add goal: Finish 10 GATE mock tests”.',
+        quickReplies: isTe ? ['ఈరోజు సారాంశం'] : ['Open goals', 'Daily summary']
       };
     }
-    const lines = goals
-      .slice(0, 6)
-      .map((g) => `• ${g.completed ? '✅' : '🎯'} ${g.title} (${g.current}/${g.target} ${g.unit})`)
-      .join('\n');
+    const lines = goals.slice(0, 6).map((g) => `• ${g.completed ? '✅' : '🎯'} ${g.title} (${g.current}/${g.target} ${g.unit})`).join('\n');
     return {
       intent: 'goal_list',
-      reply: `🎯 Your Goals (${goals.filter((g) => g.completed).length}/${goals.length} completed):\n${lines}`,
-      quickReplies: ['Open goals', 'Weekly summary']
+      reply: isTe
+        ? `🎯 మీ లక్ష్యాలు (${goals.filter((g) => g.completed).length}/${goals.length} పూర్తి):\n${lines}`
+        : `🎯 Your Goals (${goals.filter((g) => g.completed).length}/${goals.length} completed):\n${lines}`,
+      quickReplies: isTe ? ['ఈ వారం సారాంశం'] : ['Open goals', 'Weekly summary']
     };
   }
 
-  // G) KNOWLEDGE VAULT INTENTS
-  const vaultAddMatch = text.match(/^(?:save\s+note|add\s+(?:to\s+)?vault|vault\s+note|save\s+to\s+vault)[:\s,-]+(.+)$/i);
-  if (vaultAddMatch && vaultAddMatch[1].trim()) {
+  /* --- E) KNOWLEDGE VAULT --- */
+  const vaultAddMatch = text.match(/^(?:save\s+note|add\s+(?:to\s+)?vault|vault\s+note|save\s+to\s+vault|నోట్\s+సేవ్)[:\s,-]+(.+)$/i);
+  if (vaultAddMatch && vaultAddMatch[1].trim() && comp) {
     const body = vaultAddMatch[1].trim();
     const parts = body.split(/\s+[-–—:]\s+/);
     const title = parts.length > 1 ? parts[0].trim() : body.slice(0, 44);
@@ -612,81 +1097,256 @@ async function handleCompanionIntents(rawText, ctx) {
     if (ctx?.rerender) ctx.rerender();
     return {
       intent: 'vault_save',
-      reply: `📚 Saved “${note.title}” to your Knowledge Vault!`,
-      quickReplies: ['Open vault', 'Search vault']
+      reply: isTe ? `📚 “${note.title}” ను మీ నాలెడ్జ్ వాల్ట్‌లో సేవ్ చేశాను!` : `📚 Saved “${note.title}” to your Knowledge Vault!`,
+      quickReplies: getQuickChips(isTe)
     };
   }
 
-  const vaultSearchMatch = text.match(/^(?:search\s+(?:my\s+)?vault(?:\s+for)?|find\s+(?:my\s+)?notes?(?:\s+about|\s+on)?|look\s+up\s+in\s+vault)[:\s,-]+(.+)$/i);
-  if (vaultSearchMatch && vaultSearchMatch[1].trim()) {
+  const vaultSearchMatch = text.match(/^(?:search\s+(?:my\s+)?vault(?:\s+for)?|find\s+(?:my\s+)?notes?(?:\s+about|\s+on)?|look\s+up\s+in\s+vault|వాల్ట్‌లో\s+వెతుకు)[:\s,-]+(.+)$/i);
+  if (vaultSearchMatch && vaultSearchMatch[1].trim() && comp) {
     const q = vaultSearchMatch[1].trim();
     let hits = comp.searchVault(q);
-
-    // Enhance with MiniLM semantic search if neural worker is ready and lexical had few hits
     if (neural.ready && hits.length < 2) {
-      const sem = await postWorkerRpc('search', { query: q, kind: 'vault', topK: 3 }, 4000);
+      const sem = await postWorkerRpc('search', { query: q, kind: 'vault', topK: 3 }, 3500);
       if (Array.isArray(sem?.results)) {
         const allNotes = comp.listVault();
         sem.results.forEach((r) => {
           if (r.score >= 0.32 && String(r.id || '').startsWith('vault:')) {
-            const nid = r.id.slice(6);
-            const found = allNotes.find((x) => x.id === nid);
+            const found = allNotes.find((x) => x.id === r.id.slice(6));
             if (found && !hits.some((h) => h.id === found.id)) hits.push(found);
           }
         });
       }
     }
-
     if (!hits.length) {
       return {
         intent: 'vault_search',
-        reply: `📚 No Knowledge Vault notes matched “${q}”. You can add one by saying “Save note: ${q} - your details”.`,
-        quickReplies: ['Open vault']
+        reply: isTe ? `📚 “${q}” గురించి వాల్ట్‌లో నోట్స్ దొరకలేదు.` : `📚 No Knowledge Vault notes matched “${q}”.`,
+        quickReplies: getQuickChips(isTe)
       };
     }
     const preview = hits.slice(0, 3).map((n) => `• ${n.title}: ${n.content.slice(0, 110)}`).join('\n');
     return {
       intent: 'vault_search',
-      reply: `📚 Found ${hits.length} note${hits.length === 1 ? '' : 's'} in your Knowledge Vault:\n${preview}`,
-      quickReplies: ['Open vault', 'Daily summary']
+      reply: isTe ? `📚 వాల్ట్‌లో ${hits.length} నోట్స్ దొరికాయి:\n${preview}` : `📚 Found ${hits.length} note${hits.length === 1 ? '' : 's'} in your Knowledge Vault:\n${preview}`,
+      quickReplies: getQuickChips(isTe)
     };
   }
 
-  if (/(open (my )?vault|show (my )?vault|knowledge vault)/i.test(lower)) {
+  if (/(open (my )?vault|show (my )?vault|knowledge vault|వాల్ట్\s+ఓపెన్)/i.test(lower) && comp) {
     if (ctx?.openCompanionHub) ctx.openCompanionHub('vault');
     const notes = comp.listVault();
     return {
       intent: 'vault_open',
-      reply: `📚 Opened your Knowledge Vault (${notes.length} saved notes).`,
-      quickReplies: ['Daily summary', 'Show my goals']
+      reply: isTe ? `📚 మీ నాలెడ్జ్ వాల్ట్ ఓపెన్ చేశాను (${notes.length} నోట్స్).` : `📚 Opened your Knowledge Vault (${notes.length} saved notes).`,
+      quickReplies: getQuickChips(isTe)
     };
+  }
+
+  /* --- F) PRAYER COMPANION --- */
+  const addPrayerMatch = text.match(/^(?:add\s+(?:a\s+)?prayer(?:\s+request)?|pray\s+request|prayer\s+request|ప్రార్థన\s+చేర్చు|ప్రార్థన\s+రిక్వెస్ట్)[:\s,-]+(.+)$/i);
+  if (addPrayerMatch && addPrayerMatch[1].trim()) {
+    const p = addPrayerRequest(addPrayerMatch[1].trim());
+    if (ctx?.rerender) ctx.rerender();
+    return {
+      intent: 'prayer_add',
+      reply: isTe
+        ? `🙏 మీ ప్రార్థన లిస్ట్‌లో చేర్చాను: “${p.text}”. దేవుడు మీ ప్రార్థన ఆలకించును గాక!`
+        : `🙏 Added to your Prayer List: “${p.text}”. May God hear and answer in His perfect time.`,
+      quickReplies: getQuickChips(isTe, 'prayer')
+    };
+  }
+
+  const ansPrayerMatch = text.match(/^(?:mark\s+prayer\s+answered|prayer\s+answered|answered\s+prayer)[:\s,-]+(.+)$/i);
+  if (ansPrayerMatch && ansPrayerMatch[1].trim()) {
+    const hit = markPrayerAnswered(ansPrayerMatch[1].trim());
+    if (ctx?.rerender) ctx.rerender();
+    return {
+      intent: 'prayer_answered',
+      reply: hit
+        ? (isTe ? `🙌 దేవునికి స్తుతి! “${hit.text || hit.title}” ప్రార్థనకు జవాబు వచ్చిందని గుర్తించాను!` : `🙌 Praise God! Marked “${hit.text || hit.title}” as answered in your Prayer List!`)
+        : (isTe ? 'ఆ పేరుతో యాక్టివ్ ప్రార్థన దొరకలేదు.' : `I couldn't find an active prayer matching “${ansPrayerMatch[1].trim()}”.`),
+      quickReplies: getQuickChips(isTe, 'prayer')
+    };
+  }
+
+  if (/(show (my )?prayer|my prayer list|list (my )?prayer|open prayer|నా ప్రార్థనలు|ప్రార్థన లిస్ట్)/i.test(lower)) {
+    if (/open prayer/i.test(lower) && ctx?.openPrayerList) ctx.openPrayerList();
+    const list = readPrayers();
+    const active = list.filter((p) => !p.answered);
+    const answered = list.filter((p) => p.answered);
+    if (!list.length) {
+      return {
+        intent: 'prayer_list',
+        reply: isTe
+          ? '🙏 మీ ప్రార్థన లిస్ట్ ఖాళీగా ఉంది. “ప్రార్థన చేర్చు: ...” అని చెప్పి యాడ్ చేయవచ్చు.'
+          : '🙏 Your Prayer List is empty right now. Say “Add prayer: ...” to add a prayer request.',
+        quickReplies: getQuickChips(isTe, 'prayer')
+      };
+    }
+    const lines = active.slice(0, 6).map((p) => `• ${p.text || p.title}`).join('\n');
+    return {
+      intent: 'prayer_list',
+      reply: isTe
+        ? `🙏 మీ ప్రార్థనలు (${active.length} యాక్టివ్, ${answered.length} జవాబు పొందినవి):\n${lines || 'అన్నీ జవాబు పొందాయి! 🙌'}`
+        : `🙏 Your Prayer List (${active.length} active, ${answered.length} answered):\n${lines || 'All prayers answered! 🙌'}`,
+      quickReplies: getQuickChips(isTe, 'prayer')
+    };
+  }
+
+  /* --- G) SCHEDULE ASSISTANT --- */
+  if (/(what'?s\s+next|what\s+is\s+next|next\s+slot|current\s+slot|what\s+should\s+i\s+do\s+now|తర్వాత\s+స్లాట్|తర్వాత\s+ఏంటి|ఇప్పుడు\s+ఏంటి|taruvata|tarvata)/i.test(lower)) {
+    return {
+      intent: 'schedule_next',
+      reply: buildWhatsNextReply(ctx, isTe),
+      quickReplies: getQuickChips(isTe, 'schedule')
+    };
+  }
+
+  if (/(free\s+time|when\s+am\s+i\s+free|open\s+slots|free\s+windows|ఖాళీ\s+సమయం|ఎప్పుడు\s+ఖాళీ|khali\s+samayam)/i.test(lower)) {
+    return {
+      intent: 'schedule_free',
+      reply: buildFreeTimeReply(ctx, isTe),
+      quickReplies: getQuickChips(isTe, 'schedule')
+    };
+  }
+
+  if (/(remaining\s+slots|what'?s\s+left\s+today|uncompleted\s+slots|pending\s+slots|మిగిలిన\s+స్లాట్లు|ఇంకా\s+ఏం\s+మిగిలాయి)/i.test(lower)) {
+    return {
+      intent: 'schedule_remaining',
+      reply: buildRemainingSlotsReply(ctx, isTe),
+      quickReplies: getQuickChips(isTe, 'schedule')
+    };
+  }
+
+  // Quick Telugu/English Alarm or Slot command ("5:30 కి అలారం పెట్టు", "Add slot Study at 4 pm")
+  if (/(అలారం\s+పెట్టు|alarm\s+pettu)/i.test(text)) {
+    const t24 = parseTimeFromUtterance(text);
+    if (t24) {
+      const r = await actions.setAlarm({ time: t24, label: 'Morning Wake Up', telugu: true });
+      return { intent: 'alarm_set', reply: r.say, quickReplies: getQuickChips(true, 'schedule') };
+    }
+  }
+
+  const quickSlotMatch = text.match(/^(?:add|schedule|create)\s+slot\s+(.+?)\s+at\s+(.+)$/i);
+  if (quickSlotMatch) {
+    const t24 = parseTimeFromUtterance(quickSlotMatch[2]);
+    if (t24) {
+      const r = await actions.addSlot({ name: quickSlotMatch[1].trim(), time: t24, fullScreenReminder: true, telugu: isTe });
+      return { intent: 'slot_add', reply: r.say, quickReplies: getQuickChips(isTe, 'schedule') };
+    }
+  }
+
+  /* --- H) ENHANCED DIARY SEARCH --- */
+  const diarySearchMatch = text.match(/(?:search\s+(?:my\s+)?diary(?:\s+for)?|find\s+in\s+(?:my\s+)?diary|what\s+did\s+i\s+write\s+(?:in\s+(?:my\s+)?diary\s+)?(?:on|about|for)?|నా\s+డైరీలో\s+వెతుకు|డైరీ\s+వెతుకు)[:\s,-]*(.*)$/i);
+  if (diarySearchMatch) {
+    const q = (diarySearchMatch[1] || '').replace(/^(on|about|for)\s+/i, '').trim();
+    const reply = await performEnhancedDiarySearch(ctx, q, isTe);
+    return {
+      intent: 'diary_search',
+      reply,
+      quickReplies: getQuickChips(isTe)
+    };
+  }
+
+  /* --- I) BIBLE COMPANION (DAILY DEVOTIONAL + TOPIC VERSE SEARCH) --- */
+  if (/(daily\s+devotional|morning\s+devotion|devotional|నేటి\s+వాక్యం\s+ప్రార్థన|దైనిక\s+ధ్యానం)/i.test(lower)) {
+    const v = await findBestVerse(ctx, { isTe });
+    sessionCtx.lastVerse = v;
+    const p = await actions.getPrayer({ telugu: isTe });
+    const header = isTe ? '🌅 నేటి దైనిక ధ్యానం' : '🌅 Daily Devotional';
+    return {
+      intent: 'devotional',
+      reply: `${header}\n\n✨ “${v.text}”\n— ${v.reference}\n\n${p.say}`,
+      quickReplies: getQuickChips(isTe, 'bible')
+    };
+  }
+
+  const verseTopicMatch = text.match(/(?:verse|scripture|bible\s+verse|వాక్యం|vaakyam|vakyam)\s+(?:about|for|on|when\s+i\s+feel|గురించి|కోసం)\s+(.+)/i);
+  if (verseTopicMatch && verseTopicMatch[1].trim()) {
+    const q = verseTopicMatch[1].trim();
+    const topic = detectTopicKey(q);
+    const v = await findBestVerse(ctx, { topic, query: q, isTe });
+    sessionCtx.lastVerse = v;
+    return {
+      intent: 'verse_topic',
+      reply: `✨ “${v.text}”\n— ${v.reference}`,
+      quickReplies: getQuickChips(isTe, 'bible')
+    };
+  }
+
+  // Direct Telugu Bible / Prayer / Story / Joke / Schedule / Greeting intents (guaranteed natural Telugu replies!)
+  if (isTe) {
+    if (/(వాక్యం|vaakyam|vakyam|బైబిల్\s+వాక్యం|verse)/i.test(text)) {
+      const topic = detectTopicKey(text);
+      const v = await findBestVerse(ctx, { topic, query: text, isTe: true });
+      sessionCtx.lastVerse = v;
+      return { intent: 'verse', reply: `✨ “${v.text}”\n— ${v.reference}`, quickReplies: getQuickChips(true, 'bible') };
+    }
+    if (/(కథ|katha|బైబిల్\s+కథ|story)/i.test(text)) {
+      const r = await actions.getStory({ telugu: true });
+      return { intent: 'story', reply: r.say, quickReplies: getQuickChips(true, 'bible') };
+    }
+    if (/(ప్రార్థన|ప్రార్థించు|prardhana|prarthana|భయం|ఆందోళన|బాధ|అలసిపోయా)/i.test(text)) {
+      const topic = detectTopicKey(text);
+      const r = await actions.getPrayer({ telugu: true, topic });
+      return { intent: 'prayer', reply: r.say, quickReplies: getQuickChips(true, 'prayer') };
+    }
+    if (/(జోక్|హాస్యం|నవ్వు|joke)/i.test(text)) {
+      const r = await actions.getJoke({ telugu: true });
+      return { intent: 'joke', reply: r.say, quickReplies: getQuickChips(true) };
+    }
+    if (/(షెడ్యూల్|నా\s+స్లాట్లు|ఈరోజు\s+పనులు)/i.test(text)) {
+      const r = await actions.listSchedule({ telugu: true });
+      return { intent: 'schedule_list', reply: r.say, quickReplies: getQuickChips(true, 'schedule') };
+    }
+    if (/(నమస్కారం|హలో|హాయ్|ఎలా\s+ఉన్నావ్|శుభోదయం|namaskaram|ela\s+unnav)/i.test(text)) {
+      const nm = actions.getUserName();
+      return {
+        intent: 'greeting',
+        reply: `నమస్కారం ${nm}! నేను జోనాథన్ — మీతో ఎప్పుడూ ఉన్నాను. ఈరోజు సారాంశం, తర్వాతి స్లాట్, బైబిల్ వాక్యం లేదా ప్రార్థన ఏది కావాలన్నా అడగండి!`,
+        quickReplies: getQuickChips(true)
+      };
+    }
+    if (/(శుభరాత్రి|గుడ్\s+నైట్|పడుకుంటున్నా|shubharatri)/i.test(text)) {
+      return {
+        intent: 'good_night',
+        reply: `🌙 శుభరాత్రి! ${MOOD_PRAYERS.night.te}`,
+        quickReplies: []
+      };
+    }
   }
 
   return null;
 }
 
 /* ============================================================
-   4. MAIN SAY() ROUTER (COMPANION v3.4 + JONATHAN BRAIN v3.0 + FALLBACK)
+   6. MAIN SAY() ROUTER (v3.5 UPGRADED + JONATHAN BRAIN + SMART FALLBACK)
    ============================================================ */
 async function say(text, ctx) {
   activeCtx = ctx || activeCtx;
   const clean = String(text || '').trim();
+  const isTe = detectTelugu(clean);
+
   if (!clean) {
-    return { reply: 'Say or type anything — I am listening!', quickReplies: ['Daily summary', 'Give me a verse', 'Show my goals'] };
+    return {
+      reply: isTe ? 'చెప్పండి — నేను వింటున్నాను!' : 'Say or type anything — I am listening!',
+      quickReplies: getQuickChips(isTe)
+    };
   }
 
-  // 1) Check v3.4 Companion Intents first (Memory, Goals, Summaries, Vault, Context)
-  const compRes = await handleCompanionIntents(clean, activeCtx);
-  if (compRes) {
+  // 1) Upgraded v3.5 Bilingual Companion, Bible, Prayer, Schedule & Diary Search Intents
+  const upRes = await handleUpgradedIntents(clean, activeCtx);
+  if (upRes) {
     sessionCtx.lastUserText = clean;
-    sessionCtx.lastBotReply = compRes.reply;
-    sessionCtx.lastIntent = compRes.intent || 'companion';
-    sessionCtx.history.push({ user: clean, bot: compRes.reply });
+    sessionCtx.lastBotReply = upRes.reply;
+    sessionCtx.lastIntent = upRes.intent || 'companion';
+    sessionCtx.history.push({ user: clean, bot: upRes.reply });
     if (sessionCtx.history.length > 8) sessionCtx.history.shift();
-    return compRes;
+    return upRes;
   }
 
-  // 2) Delegate to existing JonathanBrain (38+ intents: alarms, schedule, diary, Bible, prayers, jokes, Telugu)
+  // 2) Existing JonathanBrain (38+ intents: alarms, schedule, diary, Bible, prayers, jokes)
   const brain = await ensureBrainCore();
   if (brain) {
     try {
@@ -709,64 +1369,73 @@ async function say(text, ctx) {
             intent,
             quickReplies: Array.isArray(res.quickReplies) && res.quickReplies.length
               ? res.quickReplies
-              : ['Daily summary', 'Give me a verse', 'Show my goals']
+              : getQuickChips(isTe)
           };
         }
       }
     } catch (_) {}
   }
 
-  // 3) Smart Local Fallback (checks Local Memory & Knowledge Vault + Bible/Jokes/Prayers)
+  // 3) Smart Local Fallback (Bilingual Help + Mood Prayers + Memory/Vault lookup)
   const actions = buildAppActions();
   const lower = clean.toLowerCase();
   let fallback = null;
 
-  if (/what can you do|help|features/i.test(lower)) {
+  if (/what can you do|help|features|నువ్వు ఏం చేయగలవ్/i.test(lower)) {
     fallback = {
       intent: 'help',
-      reply: 'Here is what I can do 100% offline:\n• Alarms & Full-Screen Slot Reminders (“wake me at 6”)\n• Daily & Weekly Summaries (“daily summary”, “weekly summary”)\n• Local Memory (“remember that...”, “what do you remember?”)\n• Goals Tracker (“add goal: ...”, “show my goals”)\n• Knowledge Vault (“save note: ...”, “search vault for...”)\n• Bible Verses, Stories, Short Prayers, Jokes & Diary Search',
-      quickReplies: ['Daily summary', 'Show my goals', 'Give me a verse', 'Tell me a joke']
+      reply: isTe
+        ? 'నేను 100% ఆఫ్‌లైన్‌లో ఇవన్నీ చేయగలను:\n• అలారాలు & ఫుల్-స్క్రీన్ స్లాట్ రిమైండర్లు (“5:30 కి అలారం పెట్టు”)\n• షెడ్యూల్ అసిస్టెంట్ (“తర్వాత స్లాట్ ఏంటి?”, “ఖాళీ సమయం ఎప్పుడు?”)\n• డైలీ & వీక్లీ సారాంశం (“ఈరోజు సారాంశం”, “ఈ వారం సారాంశం”)\n• లోకల్ మెమరీ (“గుర్తుంచుకో: ...”), లక్ష్యాలు, నాలెడ్జ్ వాల్ట్\n• బైబిల్ వాక్యాలు, కథలు, ప్రార్థన లిస్ట్, డైరీ సెర్చ్ & జోక్స్!'
+        : 'Here is what I can do 100% offline:\n• Wake-Up Alarms & Full-Screen Slot Reminders (“wake me at 6”, “add slot Study at 4 pm”)\n• Schedule Assistant (“what’s next?”, “when am I free?”, “remaining slots today”)\n• Daily & Weekly Summaries (“daily summary”, “weekly summary”)\n• Local Memory (“remember that...”), Goals (“add goal: ...”) & Knowledge Vault (“save note: ...”)\n• Bible & Prayer Companion (“verse about peace”, “daily devotional”, “add prayer: ...”)\n• Enhanced Diary Search (“search diary for Psalm”, “what did I write yesterday”)',
+      quickReplies: getQuickChips(isTe)
     };
-  } else if (/verse|వాక్యం|scripture|bible/i.test(lower)) {
-    const r = await actions.getVerse({ telugu: hasTelugu(clean) });
-    fallback = { intent: 'verse', reply: r.say, quickReplies: ['Give me a verse', 'Save that to vault', 'Pray for me'] };
-  } else if (/story|కథ/i.test(lower)) {
-    const r = await actions.getStory({ telugu: hasTelugu(clean) });
-    fallback = { intent: 'story', reply: r.say, quickReplies: ['Tell me a story', 'Give me a verse'] };
-  } else if (/joke|జోక్|funny|laugh/i.test(lower)) {
-    const r = await actions.getJoke({ telugu: hasTelugu(clean) });
-    fallback = { intent: 'joke', reply: r.say, quickReplies: ['Tell me a joke', 'Give me a verse'] };
-  } else if (/pray|ప్రార్థన|worried|anxious|stressed|tired|sad/i.test(lower)) {
-    const r = await actions.getPrayer({ telugu: hasTelugu(clean) });
-    fallback = { intent: 'prayer', reply: r.say, quickReplies: ['Give me a verse', 'Daily summary'] };
+  } else if (/verse|scripture|bible/i.test(lower)) {
+    const topic = detectTopicKey(clean);
+    const r = await actions.getVerse({ telugu: isTe, mood: topic });
+    fallback = { intent: 'verse', reply: r.say, quickReplies: getQuickChips(isTe, 'bible') };
+  } else if (/story/i.test(lower)) {
+    const r = await actions.getStory({ telugu: isTe });
+    fallback = { intent: 'story', reply: r.say, quickReplies: getQuickChips(isTe, 'bible') };
+  } else if (/joke|funny|laugh/i.test(lower)) {
+    const r = await actions.getJoke({ telugu: isTe });
+    fallback = { intent: 'joke', reply: r.say, quickReplies: getQuickChips(isTe) };
+  } else if (/pray|worried|anxious|stressed|tired|sad|exam/i.test(lower)) {
+    const topic = detectTopicKey(clean);
+    const r = await actions.getPrayer({ telugu: isTe, topic });
+    fallback = { intent: 'prayer', reply: r.say, quickReplies: getQuickChips(isTe, 'prayer') };
   } else {
-    // Check if the user's message matches a saved Local Memory or Vault Note!
     const memHits = window.JonathanModules?.companion?.searchMemories?.(clean) || [];
     const vaultHits = window.JonathanModules?.companion?.searchVault?.(clean) || [];
     if (memHits.length) {
       fallback = {
         intent: 'memory_context',
-        reply: `🧠 From your local memory:\n• ${memHits[0].text}`,
-        quickReplies: ['Show my memories', 'Daily summary']
+        reply: isTe ? `🧠 మీ లోకల్ మెమరీ నుండి:\n• ${memHits[0].text}` : `🧠 From your local memory:\n• ${memHits[0].text}`,
+        quickReplies: getQuickChips(isTe)
       };
     } else if (vaultHits.length) {
       fallback = {
         intent: 'vault_context',
-        reply: `📚 From your Knowledge Vault (${vaultHits[0].title}):\n${vaultHits[0].content.slice(0, 260)}`,
-        quickReplies: ['Open vault', 'Daily summary']
+        reply: isTe
+          ? `📚 మీ నాలెడ్జ్ వాల్ట్ (${vaultHits[0].title}) నుండి:\n${vaultHits[0].content.slice(0, 260)}`
+          : `📚 From your Knowledge Vault (${vaultHits[0].title}):\n${vaultHits[0].content.slice(0, 260)}`,
+        quickReplies: getQuickChips(isTe)
       };
     } else if (window.JonathanChat?.reply) {
       const chatRes = window.JonathanChat.reply(clean, activeCtx);
       fallback = {
         intent: 'chat',
-        reply: typeof chatRes === 'string' ? chatRes : (chatRes?.text || "I'm here with you! Ask for a verse, daily summary, goals, or say “Remember that...”."),
-        quickReplies: ['Daily summary', 'Give me a verse', 'Show my goals', 'Tell me a joke']
+        reply: typeof chatRes === 'string'
+          ? chatRes
+          : (chatRes?.text || (isTe ? 'నేను మీతోనే ఉన్నాను! వాక్యం, ప్రార్థన, తర్వాతి స్లాట్ లేదా ఈరోజు సారాంశం అడగండి.' : "I'm here with you! Ask for a verse, daily summary, what's next, or say “Remember that...”." )),
+        quickReplies: getQuickChips(isTe)
       };
     } else {
       fallback = {
         intent: 'fallback',
-        reply: "I'm right here with you! Try “Daily summary”, “Show my goals”, “Remember that...”, “Give me a verse”, or “Wake me at 6”.",
-        quickReplies: ['What can you do?', 'Daily summary', 'Give me a verse', 'Tell me a joke']
+        reply: isTe
+          ? 'నేను మీతోనే ఉన్నాను! “ఈరోజు సారాంశం”, “తర్వాత స్లాట్ ఏంటి?”, “ఒక వాక్యం చెప్పు” లేదా “గుర్తుంచుకో: ...” అని ప్రయత్నించండి.'
+          : "I'm right here with you! Try “Daily summary”, “What's next?”, “Verse about peace”, “Add prayer: ...”, or “Remember that...”.",
+        quickReplies: getQuickChips(isTe)
       };
     }
   }
