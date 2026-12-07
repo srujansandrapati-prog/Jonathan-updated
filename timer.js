@@ -1,5 +1,9 @@
 /* ============================================================
-   JONATHAN — TASK 1.4: GENERIC TIMER & STUDY HISTORY
+   JONATHAN — v3.5 GENERIC TIMER & STUDY HISTORY
+   v3.5 Fixes:
+   - Exposes startForSlot() & stopAndSave() on window.JonathanModules.timer
+     for Full-Screen Slot Reminders & Smart Brain voice commands (#43)
+   - Two-tap delete confirmation on Timer History session rows (#59)
    ============================================================ */
 (function () {
   window.JonathanModules = window.JonathanModules || {};
@@ -297,7 +301,7 @@
       font-size: 0.76rem;
       font-weight: 600;
       color: var(--danger);
-      padding: 4px 7px;
+      padding: 4px 8px;
       border-radius: 6px;
       background: var(--danger-bg);
     }
@@ -400,6 +404,7 @@
     historyMode: 'daily', // 'daily' | 'weekly'
     filterSlotId: 'all',
     confirmDiscard: false,
+    confirmDeleteSessionId: null,
     tickHandle: null
   };
 
@@ -424,9 +429,13 @@
   }
 
   function startTimerForSlot(slot, ctx) {
+    if (!slot) return false;
+    state.active = readActiveTimer();
     if (state.active) {
-      ctx.showToast(`Timer already running for "${state.active.slotName}". Stop it first.`);
-      return;
+      if (ctx?.showToast) {
+        ctx.showToast(`Timer already running for "${state.active.slotName}". Stop it first.`);
+      }
+      return false;
     }
     state.active = {
       slotId: slot.id,
@@ -436,12 +445,14 @@
     state.confirmDiscard = false;
     writeActiveTimer(state.active);
     ensureTicker();
-    ctx.rerender();
-    ctx.showToast(`Timer started for ${slot.name}`);
+    if (ctx?.rerender) ctx.rerender();
+    if (ctx?.showToast) ctx.showToast(`Timer started for ${slot.name}`);
+    return true;
   }
 
   async function stopAndSaveTimer(ctx) {
-    if (!state.active) return;
+    state.active = readActiveTimer();
+    if (!state.active) return null;
     const endedAt = Date.now();
     const duration = Math.max(1, Math.round((endedAt - state.active.startedAt) / 1000));
     const startDate = new Date(state.active.startedAt);
@@ -466,6 +477,7 @@
     await ctx.refreshData();
     ctx.rerender();
     ctx.showToast(`Saved ${formatDurationShort(duration)} for ${record.slotName}`);
+    return record;
   }
 
   function discardTimer(ctx) {
@@ -705,20 +717,25 @@
         ? `<p class="muted" style="text-align:center;padding:12px 0;">No completed sessions yet. Open any slot with the Timer enabled and tap <strong>Start Timer</strong>.</p>`
         : sortedSessions
             .slice(0, 25)
-            .map(
-              (s) => `
-              <div class="session-item">
-                <div class="session-main">
-                  <div class="session-slot-name">${ctx.escapeHtml(slotMap.get(s.slotId) || s.slotName || 'Slot')}</div>
-                  <div class="session-meta">${formatShortDate(s.date)} • ${formatClockTime(s.startTime)} – ${formatClockTime(s.endTime)}</div>
+            .map((s) => {
+              const isConfirmDel = state.confirmDeleteSessionId === s.id;
+              return `
+                <div class="session-item">
+                  <div class="session-main">
+                    <div class="session-slot-name">${ctx.escapeHtml(slotMap.get(s.slotId) || s.slotName || 'Slot')}</div>
+                    <div class="session-meta">${formatShortDate(s.date)} • ${formatClockTime(s.startTime)} – ${formatClockTime(s.endTime)}</div>
+                  </div>
+                  <div class="session-right">
+                    <span class="session-dur">${formatDurationShort(s.duration)}</span>
+                    ${
+                      isConfirmDel
+                        ? `<button type="button" class="session-del-btn" data-confirm-delete-session="${s.id}">Tap to Delete</button>`
+                        : `<button type="button" class="session-del-btn" data-delete-session="${s.id}" aria-label="Delete session">✕</button>`
+                    }
+                  </div>
                 </div>
-                <div class="session-right">
-                  <span class="session-dur">${formatDurationShort(s.duration)}</span>
-                  <button type="button" class="session-del-btn" data-delete-session="${s.id}" aria-label="Delete session">✕</button>
-                </div>
-              </div>
-            `
-            )
+              `;
+            })
             .join('');
 
     return `
@@ -801,6 +818,9 @@
       ensureTicker();
     },
 
+    startForSlot: startTimerForSlot,
+    stopAndSave: stopAndSaveTimer,
+
     renderLiveBanner(ctx) {
       injectStyles();
       return renderLiveBanner(ctx);
@@ -863,6 +883,7 @@
       container.querySelectorAll('[data-history-mode]').forEach((btn) => {
         btn.addEventListener('click', () => {
           state.historyMode = btn.dataset.historyMode;
+          state.confirmDeleteSessionId = null;
           ctx.rerender();
         });
       });
@@ -871,6 +892,7 @@
       if (slotSelect) {
         slotSelect.addEventListener('change', () => {
           state.filterSlotId = slotSelect.value;
+          state.confirmDeleteSessionId = null;
           ctx.rerender();
         });
       }
@@ -883,8 +905,16 @@
       });
 
       container.querySelectorAll('[data-delete-session]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.confirmDeleteSessionId = btn.dataset.deleteSession;
+          ctx.rerender();
+        });
+      });
+
+      container.querySelectorAll('[data-confirm-delete-session]').forEach((btn) => {
         btn.addEventListener('click', async () => {
-          await ctx.db.delete(ctx.STORES.TIMER_SESSIONS, btn.dataset.deleteSession);
+          await ctx.db.delete(ctx.STORES.TIMER_SESSIONS, btn.dataset.confirmDeleteSession);
+          state.confirmDeleteSessionId = null;
           await ctx.refreshData();
           ctx.rerender();
           ctx.showToast('Session deleted.');
