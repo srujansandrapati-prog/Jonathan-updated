@@ -339,7 +339,7 @@ public class JonathanAlarmService extends Service {
         createChannels();
 
         Intent fullScreenIntent = new Intent(this, MainActivity.class);
-        fullScreenIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_SINGLE_TOP);
+        fullScreenIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         fullScreenIntent.putExtra("jonathan_alarm_trigger", true);
         fullScreenIntent.putExtra("trigger_token", triggerToken);
         fullScreenIntent.putExtra("alarm_mode", mode);
