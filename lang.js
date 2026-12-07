@@ -1,5 +1,5 @@
 /* ============================================================
-   JONATHAN — v2.6 BILINGUAL ENGINE (ENGLISH & తెలుగు)
+   JONATHAN — v3.5 BILINGUAL ENGINE (ENGLISH & తెలుగు)
    Two Independent Settings:
    1) contentLang ('en' | 'te'): Voice, Morning Alarm, Verses & Stories
    2) uiLang      ('en' | 'te'): App Menus & Buttons (defaults to 'en')
@@ -20,6 +20,8 @@
       tab_word: 'Word',
       tab_media: 'Media',
       tab_more: 'More',
+      today_sub_schedule: '📅 Schedule',
+      today_sub_alarms: '⏰ Alarms',
       greeting_morning: 'Good morning',
       greeting_afternoon: 'Good afternoon',
       greeting_evening: 'Good evening',
@@ -44,8 +46,9 @@
       btn_open_diary: '📖 Open Diary Book',
       diary_sub_book: '📖 Diary Book',
       diary_sub_prayers: '🙏 Prayer List',
-      more_sub_history: '⏱️ Timer History',
-      more_sub_system: '⚙️ System & Backup',
+      more_sub_hub: '🌟 Companion',
+      more_sub_history: '⏱️ Timers',
+      more_sub_system: '⚙️ System',
       word_sub_verses: '✨ Verses',
       word_sub_stories: '📜 Stories',
       word_sub_add: '➕ Add Own',
@@ -80,6 +83,8 @@
       tab_word: 'వాక్యం',
       tab_media: 'మీడియా',
       tab_more: 'మరిన్ని',
+      today_sub_schedule: '📅 షెడ్యూల్',
+      today_sub_alarms: '⏰ అలారాలు',
       greeting_morning: 'శుభోదయం',
       greeting_afternoon: 'శుభ మధ్యాహ్నం',
       greeting_evening: 'శుభ సాయంత్రం',
@@ -104,8 +109,9 @@
       btn_open_diary: '📖 డైరీ పుస్తకం తెరువు',
       diary_sub_book: '📖 డైరీ పుస్తకం',
       diary_sub_prayers: '🙏 ప్రార్థన జాబితా',
-      more_sub_history: '⏱️ టైమర్ చరిత్ర',
-      more_sub_system: '⚙️ సెట్టింగ్స్ & బ్యాకప్',
+      more_sub_hub: '🌟 సహచరుడు',
+      more_sub_history: '⏱️ టైమర్లు',
+      more_sub_system: '⚙️ సెట్టింగ్స్',
       word_sub_verses: '✨ వాక్యాలు',
       word_sub_stories: '📜 కథలు',
       word_sub_add: '➕ కొత్తది చేర్చు',
