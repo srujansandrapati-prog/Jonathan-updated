@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version_label:
-        description: 'APK Version Label (e.g., v3.4)'
+        description: 'APK Version Label (e.g., v3.5)'
         required: false
-        default: 'v3.4'
+        default: 'v3.5'
 
 jobs:
   build-apk:
@@ -40,7 +40,7 @@ jobs:
           fi
           npx cap sync android
 
-      - name: Inject Native Alarm & Full-Screen Slot Reminder Engine
+      - name: Inject Native Alarm, Icon, Splash & App Shortcuts
         run: node setup-native-alarm.js
 
       - name: Build Debug APK
@@ -52,6 +52,6 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Jonathan-${{ inputs.version_label || 'v3.4' }}-Android-APK
+          name: Jonathan-${{ inputs.version_label || 'v3.5' }}-Android-APK
           path: android/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 30
