@@ -1,8 +1,13 @@
 /* ============================================================
-   JONATHAN — v2.3 DAILY ROUTINE & COMPANION UPGRADE:
+   JONATHAN — v3.5 DAILY ROUTINE & COMPANION UPGRADE:
    1) DAILY COMPANION CHECK-IN (Verse of the Day + Mood + Focus Jump)
-   2) ONE-TAP SLOT CHECK-OFFS, PROGRESS BAR & 14-DAY STREAK GRID
-   3) LIVING PRAYER LIST & ANSWERED PRAYERS WALL
+   2) ONE-TAP SLOT CHECK-OFFS, PROGRESS BAR & PER-DAY 14-DAY STREAK GRID
+   3) LIVING PRAYER LIST & ANSWERED PRAYERS WALL (UNIFIED SCHEMA)
+   v3.5 Fixes:
+   - Unified Prayer List schema (status + answered + title + createdDate) so Smart Brain,
+     Companion Summaries, and Prayer List UI stay 100% synced (#22)
+   - Exposes markSlotDoneToday() so Full-Screen Slot Reminders sync in-memory checks (#24)
+   - 14-Day Consistency Grid computes each past day's actual scheduled slot count (#50)
    ============================================================ */
 (function () {
   window.JonathanModules = window.JonathanModules || {};
@@ -10,6 +15,7 @@
   const CHECKS_KEY = 'jonathan_slot_checks_v1';
   const PRAYERS_KEY = 'jonathan_prayers_v1';
   const CHECKIN_KEY = 'jonathan_daily_checkin_v1';
+  const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
   const ROUTINE_STYLES = `
     /* Daily Companion Check-In Card */
@@ -321,7 +327,9 @@
 
   function formatShortDate(dateStr) {
     if (!dateStr) return '';
-    const [y, m, d] = dateStr.split('-').map(Number);
+    const clean = String(dateStr).slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) return '';
+    const [y, m, d] = clean.split('-').map(Number);
     return new Date(y, m - 1, d).toLocaleDateString(undefined, {
       day: 'numeric',
       month: 'short',
@@ -329,7 +337,7 @@
     });
   }
 
-  /* ---------- Storage Helpers ---------- */
+  /* ---------- Storage & Schema Normalization Helpers ---------- */
   function readChecksMap() {
     try {
       const raw = localStorage.getItem(CHECKS_KEY);
@@ -346,11 +354,34 @@
     } catch (_) {}
   }
 
+  function normalizePrayerItem(p) {
+    if (!p || typeof p !== 'object') return null;
+    const isAnswered = p.status === 'answered' || p.answered === true;
+    const createdDate = p.createdDate || (p.createdAt ? String(p.createdAt).slice(0, 10) : toLocalDateStr());
+    const answeredDate = isAnswered
+      ? (p.answeredDate || (p.answeredAt ? String(p.answeredAt).slice(0, 10) : toLocalDateStr()))
+      : '';
+    return {
+      ...p,
+      title: String(p.title || p.text || '').trim() || 'Prayer Request',
+      category: p.category || 'Personal',
+      notes: String(p.notes || '').trim(),
+      status: isAnswered ? 'answered' : 'active',
+      answered: isAnswered,
+      prayedCount: Number(p.prayedCount) || 0,
+      lastPrayedDate: p.lastPrayedDate || '',
+      createdDate,
+      answeredDate,
+      testimony: String(p.testimony || '').trim()
+    };
+  }
+
   function readPrayers() {
     try {
       const raw = localStorage.getItem(PRAYERS_KEY);
       const parsed = raw ? JSON.parse(raw) : [];
-      return Array.isArray(parsed) ? parsed : [];
+      if (!Array.isArray(parsed)) return [];
+      return parsed.map(normalizePrayerItem).filter(Boolean);
     } catch (_) {
       return [];
     }
@@ -358,7 +389,8 @@
 
   function writePrayers(list) {
     try {
-      localStorage.setItem(PRAYERS_KEY, JSON.stringify(list));
+      const normalized = (Array.isArray(list) ? list : []).map(normalizePrayerItem).filter(Boolean);
+      localStorage.setItem(PRAYERS_KEY, JSON.stringify(normalized));
     } catch (_) {}
   }
 
@@ -449,7 +481,21 @@
     return Array.isArray(arr) && arr.includes(slotId);
   }
 
+  function markSlotDoneToday(slotId) {
+    if (!slotId) return false;
+    const todayStr = toLocalDateStr();
+    state.checksMap = readChecksMap();
+    const cur = Array.isArray(state.checksMap[todayStr]) ? [...state.checksMap[todayStr]] : [];
+    if (!cur.includes(slotId)) {
+      cur.push(slotId);
+      state.checksMap[todayStr] = cur;
+      writeChecksMap(state.checksMap);
+    }
+    return true;
+  }
+
   function toggleSlotDone(slotId, dateStr = toLocalDateStr()) {
+    state.checksMap = readChecksMap();
     const cur = Array.isArray(state.checksMap[dateStr]) ? [...state.checksMap[dateStr]] : [];
     const idx = cur.indexOf(slotId);
     let nowDone = false;
@@ -500,6 +546,13 @@
     return { current, best };
   }
 
+  function getScheduledCountForDate(dateObj, allSlots) {
+    const dayKey = WEEKDAYS[dateObj.getDay()];
+    return (Array.isArray(allSlots) ? allSlots : []).filter(
+      (s) => Array.isArray(s.repeatDays) && s.repeatDays.includes(dayKey)
+    ).length;
+  }
+
   function renderProgressCard(todaySlots, ctx) {
     injectStyles();
     const todayStr = toLocalDateStr();
@@ -507,6 +560,7 @@
     const completed = todaySlots.filter((s) => isSlotDoneOnDate(s.id, todayStr)).length;
     const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
     const streaks = computeStreaks();
+    const allSlots = Array.isArray(ctx?.slots) ? ctx.slots : todaySlots;
 
     let gridHtml = '';
     if (state.showConsistencyGrid) {
@@ -516,15 +570,16 @@
         const d = addDays(today, -i);
         const ds = toLocalDateStr(d);
         const count = Array.isArray(state.checksMap[ds]) ? state.checksMap[ds].length : 0;
+        const dayScheduled = getScheduledCountForDate(d, allSlots);
         let lvl = '';
         if (count > 0) {
-          const ratio = total > 0 ? count / total : 1;
+          const ratio = dayScheduled > 0 ? count / dayScheduled : 1;
           lvl = ratio >= 0.8 ? 'lvl-3' : ratio >= 0.4 ? 'lvl-2' : 'lvl-1';
         }
         const dayNum = d.getDate();
         const dow = d.toLocaleDateString(undefined, { weekday: 'narrow' });
         cells.push(
-          `<div class="cons-day ${lvl} ${i === 0 ? 'is-today' : ''}" title="${ds}: ${count} completed">
+          `<div class="cons-day ${lvl} ${i === 0 ? 'is-today' : ''}" title="${ds}: ${count}${dayScheduled > 0 ? `/${dayScheduled}` : ''} completed">
              <div style="opacity:0.75;font-size:0.64rem;">${dow}</div>
              <div>${dayNum}</div>
            </div>`
@@ -851,8 +906,8 @@
 
     const esc = ctx.escapeHtml;
     const todayStr = toLocalDateStr();
-    const activeList = state.prayers.filter((p) => p.status !== 'answered');
-    const answeredList = state.prayers.filter((p) => p.status === 'answered');
+    const activeList = state.prayers.filter((p) => p.status !== 'answered' && !p.answered);
+    const answeredList = state.prayers.filter((p) => p.status === 'answered' || p.answered === true);
     const showing = state.prayerFilter === 'answered' ? answeredList : activeList;
 
     const cardsHtml =
@@ -879,9 +934,10 @@
            </section>`
         : showing
             .map((p) => {
-              const isAns = p.status === 'answered';
+              const isAns = p.status === 'answered' || p.answered === true;
               const prayedToday = p.lastPrayedDate === todayStr;
               const isConfirmDel = state.confirmDeletePrayerId === p.id;
+              const addedLabel = formatShortDate(p.createdDate);
               return `
                 <article class="prayer-card ${isAns ? 'answered' : ''}">
                   <div class="prayer-top">
@@ -891,8 +947,7 @@
                   ${p.notes ? `<div class="prayer-notes">${esc(p.notes)}</div>` : ''}
                   ${isAns && p.testimony ? `<div class="prayer-testimony"><strong>Testimony:</strong> ${esc(p.testimony)}</div>` : ''}
                   <div class="prayer-meta">
-                    Added ${formatShortDate(p.createdDate)}
-                    • Prayed ${p.prayedCount || 0} ${(p.prayedCount || 0) === 1 ? 'time' : 'times'}
+                    ${addedLabel ? `Added ${addedLabel} • ` : ''}Prayed ${p.prayedCount || 0} ${(p.prayedCount || 0) === 1 ? 'time' : 'times'}
                     ${isAns && p.answeredDate ? ` • Answered ${formatShortDate(p.answeredDate)}` : ''}
                   </div>
                   <div class="prayer-actions">
@@ -975,6 +1030,7 @@
               category,
               notes,
               status: 'active',
+              answered: false,
               prayedCount: 0,
               lastPrayedDate: '',
               createdDate: toLocalDateStr(),
@@ -1009,7 +1065,7 @@
           const testimony = (form.querySelector('#prayer-testimony-input')?.value || '').trim();
           state.prayers = state.prayers.map((p) =>
             p.id === state.answeringPrayerId
-              ? { ...p, status: 'answered', answeredDate: toLocalDateStr(), testimony }
+              ? { ...p, status: 'answered', answered: true, answeredDate: toLocalDateStr(), testimony }
               : p
           );
           writePrayers(state.prayers);
@@ -1069,7 +1125,7 @@
       btn.addEventListener('click', () => {
         const id = btn.dataset.prayerReopen;
         state.prayers = state.prayers.map((p) =>
-          p.id === id ? { ...p, status: 'active' } : p
+          p.id === id ? { ...p, status: 'active', answered: false } : p
         );
         writePrayers(state.prayers);
         state.prayerFilter = 'active';
@@ -1122,6 +1178,8 @@
     isSlotDoneToday(slotId) {
       return isSlotDoneOnDate(slotId, toLocalDateStr());
     },
+
+    markSlotDoneToday,
 
     renderCheckinCard,
     renderProgressCard,
