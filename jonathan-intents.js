@@ -1,13 +1,7 @@
 /* ============================================================
-   JONATHAN — INTENT CATALOG (v3.0)
+   JONATHAN — INTENT CATALOG (v3.5)
    One place to teach Jonathan new things. To add a skill:
    add an entry here + a matching function in `actions`.
-   v3.0 Additions:
-   - joke_request (connects to data/jokes.json)
-   - study_pep (connects to data/prayers.json -> studyPep)
-   - progress_check (live daily routine progress)
-   - focus_mode (opens Full-Screen Focus Mode)
-   - Uses f.now() in date_today for deterministic testing
    ============================================================ */
 
 const mood = (id, label, examples, lines, keywords = []) => ({
@@ -170,7 +164,11 @@ export const INTENTS = {
   story_request: {
     group: 'task', action: 'tellStory', quick: ['Another story', 'Give me a verse'],
     label: () => 'tell you a Bible story',
-    done: (s, r) => [r && r.data && r.data.text ? (r.data.title ? `Here's a story: ${r.data.title}\n\n` : '') + r.data.text : 'Let me tell you a story.'],
+    done: (s, r) => [
+      r && r.data && r.data.text
+        ? `${r.data.title ? `📖 ${r.data.title}${r.data.ref ? ` (${r.data.ref})` : ''}\n\n` : ''}${r.data.text}${r.data.takeaway ? `\n\n💡 Takeaway: ${r.data.takeaway}` : ''}`
+        : 'Let me tell you a story.',
+    ],
     examples: [
       'tell me a story', "I'm bored", 'I am bored, tell me something', 'share a Bible story',
       'inspire me with a story', 'nothing to do, entertain me', 'say a story from the Bible',
