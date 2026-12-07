@@ -1,249 +1,156 @@
 /* ============================================================
-   JONATHAN — PHASE 2 FINALE (v2.1):
-   1) INTERACTIVE ALARM CHALLENGE PREVIEW (Math, Bible Verse, Shake)
-   2) SINGLE-FILE BACKUP EXPORT & IMPORT (ALL 7 LOCAL TABLES)
+   JONATHAN — v3.3 ALARM CHALLENGE SCREEN, SNOOZE & BACKUP TOOLS
+   - Full-Screen Wake-Up Alarm Screen (Math, Bible Verse, Shake)
+   - Stops native Android JonathanAlarmService immediately on solve/snooze
+   - Snooze (5 min / 10 min) + Safe Double-Tap Emergency Stop (✕)
+   - Speaks Warm Morning Greeting + Verse of the Day after solving
+   - Full Offline JSON Export & Restore (all 7 stores + localStorage)
+   - Default Alarm Ringtone picker from Media Library
    ============================================================ */
 (function () {
   window.JonathanModules = window.JonathanModules || {};
 
+  const DEFAULT_RINGTONE_KEY = 'jonathan_alarm_ringtone_v1';
+  const BACKUP_LS_KEYS = [
+    'jonathan_lang_v1',
+    'jonathan_profile_v1',
+    'jonathan_voice_reply_enabled_v1',
+    'jonathan_alarms_v1',
+    'jonathan_notif_prefs_v1',
+    'jonathan_alarm_ringtone_v1',
+    'jonathan_content_sync_meta_v1',
+    'jonathan_daily_checkin_v1',
+    'jonathan_slot_checks_v1',
+    'jonathan_prayers_v1',
+    'jonathan_nav_state_v1',
+    'jonathan_word_subtab_v1',
+    'jonathan_word_ui_v1'
+  ];
+
   const TOOLS_STYLES = `
-    /* Alarm Challenge Full-Screen Overlay */
     .alarm-overlay {
       position: fixed;
       inset: 0;
-      z-index: 1500;
-      background: linear-gradient(160deg, #172554 0%, #1e3a8a 52%, #0f172a 100%);
+      z-index: 2200;
+      background: linear-gradient(160deg, #0f172a 0%, #1e3a8a 55%, #1d4ed8 100%);
       color: #ffffff;
-      display: none;
+      display: flex;
       flex-direction: column;
+      padding: calc(18px + env(safe-area-inset-top)) 18px calc(22px + env(safe-area-inset-bottom));
       overflow-y: auto;
-      padding: calc(18px + env(safe-area-inset-top)) 16px calc(24px + env(safe-area-inset-bottom));
     }
 
-    .alarm-overlay.open {
-      display: flex;
-    }
-
-    .alarm-inner {
-      width: 100%;
-      max-width: 460px;
-      margin: auto;
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-    }
-
-    .alarm-top-row {
+    .alarm-top-bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
+      gap: 10px;
+      margin-bottom: 14px;
     }
 
-    .alarm-badge {
+    .alarm-live-badge {
       display: inline-flex;
       align-items: center;
       gap: 6px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: rgba(250, 204, 21, 0.2);
+      border: 1px solid rgba(250, 204, 21, 0.55);
+      color: #fde68a;
       font-size: 0.78rem;
       font-weight: 700;
-      padding: 5px 11px;
+      animation: alarmPulse 1.2s ease-in-out infinite;
+    }
+
+    @keyframes alarmPulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.75; transform: scale(0.98); }
+    }
+
+    .alarm-close-x {
+      padding: 6px 12px;
       border-radius: 999px;
-      background: rgba(239, 68, 68, 0.25);
-      border: 1px solid rgba(248, 113, 113, 0.55);
-      color: #fecaca;
-    }
-
-    .alarm-badge.solved {
-      background: rgba(34, 197, 94, 0.22);
-      border-color: rgba(74, 222, 128, 0.55);
-      color: #bbf7d0;
-    }
-
-    .alarm-ghost-btn {
-      padding: 6px 11px;
-      border-radius: 9px;
       background: rgba(255, 255, 255, 0.14);
       color: #ffffff;
-      font-size: 0.8rem;
-      font-weight: 600;
-    }
-
-    .alarm-clock-box {
-      text-align: center;
-      padding: 8px 0;
-    }
-
-    .alarm-big-time {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 2.8rem;
-      font-weight: 700;
-      letter-spacing: 0.03em;
-      line-height: 1.1;
-    }
-
-    .alarm-slot-label {
-      font-size: 1rem;
-      font-weight: 600;
-      color: #bfdbfe;
-      margin-top: 4px;
-    }
-
-    .alarm-card {
-      background: rgba(255, 255, 255, 0.08);
-      border: 1px solid rgba(255, 255, 255, 0.16);
-      border-radius: 16px;
-      padding: 18px;
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-    }
-
-    .alarm-card.shake-wrong {
-      animation: alarmWrongShake 0.32s ease;
-      border-color: #f87171;
-    }
-
-    @keyframes alarmWrongShake {
-      0%, 100% { transform: translateX(0); }
-      25% { transform: translateX(-8px); }
-      75% { transform: translateX(8px); }
-    }
-
-    .alarm-step-pill {
-      font-size: 0.76rem;
-      font-weight: 700;
-      color: #fde68a;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-    }
-
-    .alarm-question {
-      font-size: 1.85rem;
-      font-weight: 700;
-      text-align: center;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      padding: 10px 0;
-    }
-
-    .alarm-input {
-      width: 100%;
-      padding: 12px 14px;
-      border-radius: 12px;
-      border: 1.5px solid rgba(255, 255, 255, 0.28);
-      background: rgba(15, 23, 42, 0.72);
-      color: #ffffff;
-      font-size: 1.05rem;
-    }
-
-    .alarm-input:focus {
-      outline: none;
-      border-color: #60a5fa;
-      box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.25);
-    }
-
-    .alarm-verse-target {
-      font-family: Georgia, "Times New Roman", serif;
-      font-size: 1.02rem;
-      line-height: 1.55;
-      background: rgba(15, 23, 42, 0.55);
-      border-left: 3px solid #facc15;
-      padding: 12px;
-      border-radius: 0 10px 10px 0;
-      color: #fef9c3;
-      user-select: none;
-      -webkit-user-select: none;
-    }
-
-    .alarm-progress-track {
-      width: 100%;
-      height: 12px;
-      background: rgba(255, 255, 255, 0.14);
-      border-radius: 999px;
-      overflow: hidden;
-    }
-
-    .alarm-progress-fill {
-      height: 100%;
-      background: linear-gradient(90deg, #38bdf8, #4ade80);
-      border-radius: 999px;
-      transition: width 0.16s ease;
-    }
-
-    .alarm-shake-counter {
-      font-size: 2.4rem;
-      font-weight: 700;
-      text-align: center;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      color: #4ade80;
-    }
-
-    .alarm-primary-btn {
-      width: 100%;
-      padding: 12px 16px;
-      border-radius: 12px;
-      background: #facc15;
-      color: #172554;
-      font-size: 0.95rem;
-      font-weight: 700;
-      text-align: center;
-    }
-
-    .alarm-error-msg {
-      font-size: 0.82rem;
-      color: #fca5a5;
-      text-align: center;
-      min-height: 18px;
-    }
-
-    /* Backup & Import UI */
-    .backup-check-row {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      padding: 10px 12px;
-      border-radius: 10px;
-      background: var(--surface-soft);
-      border: 1px solid var(--border);
-      margin-top: 10px;
-      font-size: 0.85rem;
-    }
-
-    .backup-check-row input[type="checkbox"] {
-      width: 18px;
-      height: 18px;
-      accent-color: var(--accent);
-      flex-shrink: 0;
-    }
-
-    .backup-preview-box {
-      margin-top: 12px;
-      padding: 12px;
-      border-radius: 10px;
-      border: 1px dashed var(--accent);
-      background: var(--accent-soft);
       font-size: 0.84rem;
+      font-weight: 700;
     }
 
-    .backup-file-label {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-      padding: 10px 14px;
-      border-radius: 10px;
-      background: var(--surface-soft);
-      color: var(--text);
+    .alarm-close-x.armed {
+      background: #dc2626;
+      color: #ffffff;
+    }
+
+    .alarm-clock-big {
+      text-align: center;
+      font-size: 3.1rem;
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      line-height: 1.05;
+      margin-top: 6px;
+    }
+
+    .alarm-label-big {
+      text-align: center;
+      font-size: 1.15rem;
+      font-weight: 700;
+      color: #dbeafe;
+      margin: 6px 0 18px;
+    }
+
+    .alarm-card-glass {
+      background: rgba(255, 255, 255, 0.97);
+      color: #0f172a;
+      border-radius: 18px;
+      padding: 18px;
+      box-shadow: 0 20px 45px rgba(15, 23, 42, 0.4);
+      max-width: 480px;
+      width: 100%;
+      margin: 0 auto;
+    }
+
+    .alarm-snooze-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      max-width: 480px;
+      width: 100%;
+      margin: 14px auto 0;
+    }
+
+    .alarm-snooze-btn {
+      padding: 12px 10px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.16);
+      border: 1px solid rgba(255, 255, 255, 0.3);
+      color: #ffffff;
       font-size: 0.88rem;
-      font-weight: 600;
-      cursor: pointer;
+      font-weight: 700;
     }
 
-    .backup-file-hidden {
-      position: absolute;
-      width: 1px;
-      height: 1px;
-      opacity: 0;
-      pointer-events: none;
+    .alarm-math-eq {
+      font-size: 1.7rem;
+      font-weight: 800;
+      color: #1e3a8a;
+      text-align: center;
+      padding: 14px;
+      border-radius: 12px;
+      background: #eff6ff;
+      margin: 10px 0 12px;
+    }
+
+    .alarm-shake-bar-bg {
+      height: 14px;
+      border-radius: 999px;
+      background: #e2e8f0;
+      overflow: hidden;
+      margin: 12px 0;
+    }
+
+    .alarm-shake-bar-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #2563eb, #15803d);
+      transition: width 0.12s ease;
     }
   `;
 
@@ -255,213 +162,13 @@
     document.head.appendChild(style);
   }
 
-  /* ============================================================
-     1. INTERACTIVE ALARM CHALLENGE ENGINE (MATH / VERSE / SHAKE)
-     ============================================================ */
-  const FALLBACK_VERSES = [
-    { reference: 'Psalm 118:24', text: 'This is the day which the LORD hath made; we will rejoice and be glad in it.' },
-    { reference: 'Psalm 56:3', text: 'What time I am afraid, I will trust in thee.' },
-    { reference: 'Philippians 4:13', text: 'I can do all things through Christ which strengtheneth me.' },
-    { reference: 'Psalm 119:105', text: 'Thy word is a lamp unto my feet, and a light unto my path.' },
-    { reference: 'Joshua 1:9', text: 'Be strong and of a good courage; be not afraid, for the LORD thy God is with thee.' }
-  ];
-
-  const DEFAULT_RINGTONE_KEY = 'jonathan_alarm_ringtone_v1';
-
-  function getDefaultRingtoneId() {
-    try { return localStorage.getItem(DEFAULT_RINGTONE_KEY) || ''; } catch (_) { return ''; }
-  }
-
-  function setDefaultRingtoneId(mediaId) {
-    try {
-      if (!mediaId) localStorage.removeItem(DEFAULT_RINGTONE_KEY);
-      else localStorage.setItem(DEFAULT_RINGTONE_KEY, String(mediaId));
-    } catch (_) {}
-  }
-
-  const alarmState = {
-    isOpen: false,
-    overlayEl: null,
-    ctx: null,
-    slotName: 'Morning Wake Up',
-    challenge: 'math',
-    difficulty: 'medium',
-    ringtoneMediaId: '',
-    ringtoneTitle: '',
-    muted: false,
-    solved: false,
-    // Audio & vibration handles
-    audioCtx: null,
-    ringtoneAudio: null,
-    ringtoneUrl: null,
-    sirenTimer: null,
-    vibTimer: null,
-    songsCache: [],
-    // Challenge data
-    mathProblems: [],
-    mathIndex: 0,
-    mathError: '',
-    verseTarget: null,
-    verseInput: '',
-    verseError: '',
-    shakeTarget: 20,
-    shakeCount: 0,
-    lastShakeAt: 0,
-    motionBound: false,
-    motionHandler: null,
-    morningVerse: null
-  };
-
-  function ensureAlarmOverlay() {
-    injectStyles();
-    if (alarmState.overlayEl && document.body.contains(alarmState.overlayEl)) {
-      return alarmState.overlayEl;
-    }
-    const el = document.createElement('div');
-    el.id = 'jonathan-alarm-overlay';
-    el.className = 'alarm-overlay';
-    document.body.appendChild(el);
-    alarmState.overlayEl = el;
-    return el;
-  }
-
-  function playWarmChime() {
-    if (alarmState.muted || alarmState.solved || !alarmState.isOpen) return;
-    try {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      if (!AudioCtx) return;
-      if (!alarmState.audioCtx) alarmState.audioCtx = new AudioCtx();
-      if (alarmState.audioCtx.state === 'suspended') {
-        alarmState.audioCtx.resume().catch(() => {});
-      }
-      const ctxA = alarmState.audioCtx;
-      const now = ctxA.currentTime;
-      // Warm ascending major chord chime (C5 -> E5 -> G5)
-      [523.25, 659.25, 783.99].forEach((freq, idx) => {
-        const startAt = now + idx * 0.18;
-        const osc = ctxA.createOscillator();
-        const gain = ctxA.createGain();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(freq, startAt);
-        gain.gain.setValueAtTime(0.001, startAt);
-        gain.gain.exponentialRampToValueAtTime(0.18, startAt + 0.04);
-        gain.gain.exponentialRampToValueAtTime(0.001, startAt + 0.55);
-        osc.connect(gain);
-        gain.connect(ctxA.destination);
-        osc.start(startAt);
-        osc.stop(startAt + 0.6);
-      });
-    } catch (_) {}
-  }
-
-  async function startCustomRingtoneIfSet() {
-    const targetId = alarmState.ringtoneMediaId || getDefaultRingtoneId();
-    if (!targetId || !alarmState.ctx) return false;
-    try {
-      const item = await alarmState.ctx.db.getById(alarmState.ctx.STORES.MEDIA_LIBRARY, targetId);
-      if (!item || !item.blob) return false;
-      alarmState.ringtoneTitle = item.title || 'Custom Ringtone';
-      const url = URL.createObjectURL(item.blob);
-      const audio = new Audio(url);
-      audio.loop = true;
-      audio.volume = 0.85;
-      alarmState.ringtoneUrl = url;
-      alarmState.ringtoneAudio = audio;
-      await audio.play();
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  function setRingtoneVolume(vol) {
-    if (alarmState.ringtoneAudio) {
-      try { alarmState.ringtoneAudio.volume = Math.max(0, Math.min(1, vol)); } catch (_) {}
-    }
-  }
-
-  async function startAlarmSound() {
-    stopAlarmSound();
-    if (alarmState.muted || alarmState.solved || !alarmState.isOpen) return;
-
-    // Pause background music player if currently playing so alarm audio is clear
-    try {
-      if (window.JonathanAudio?.getCurrentItem && window.JonathanAudio.getCurrentItem()) {
-        window.JonathanAudio.stopAndHide();
-      }
-    } catch (_) {}
-
-    const hasRingtone = await startCustomRingtoneIfSet();
-    if (alarmState.muted || alarmState.solved || !alarmState.isOpen) {
-      stopAlarmSound();
-      return;
-    }
-
-    if (hasRingtone) {
-      setRingtoneVolume(0.92);
-      const subEl = alarmState.overlayEl?.querySelector('#alarm-ringing-sub');
-      if (subEl && alarmState.ringtoneTitle) {
-        subEl.textContent = `🎵 Playing: ${alarmState.ringtoneTitle}`;
-      }
-    } else {
-      // No custom ringtone chosen -> loop built-in warm chime cleanly (greeting speaks after challenge is solved!)
-      function runChimeCycle() {
-        if (alarmState.muted || alarmState.solved || !alarmState.isOpen) return;
-        playWarmChime();
-        alarmState.sirenTimer = setTimeout(runChimeCycle, 2200);
-      }
-      runChimeCycle();
-    }
-
-    try {
-      if (navigator.vibrate) {
-        navigator.vibrate([260, 180, 260]);
-        alarmState.vibTimer = setInterval(() => {
-          if (!alarmState.muted && !alarmState.solved && alarmState.isOpen) {
-            navigator.vibrate([220, 160, 220]);
-          }
-        }, 3200);
-      }
-    } catch (_) {}
-  }
-
-  function stopAlarmSound() {
-    if (alarmState.sirenTimer) {
-      clearTimeout(alarmState.sirenTimer);
-      clearInterval(alarmState.sirenTimer);
-      alarmState.sirenTimer = null;
-    }
-    if (alarmState.vibTimer) {
-      clearInterval(alarmState.vibTimer);
-      alarmState.vibTimer = null;
-    }
-    if (alarmState.ringtoneAudio) {
-      try {
-        alarmState.ringtoneAudio.pause();
-        alarmState.ringtoneAudio.removeAttribute('src');
-        alarmState.ringtoneAudio.load();
-      } catch (_) {}
-      alarmState.ringtoneAudio = null;
-    }
-    if (alarmState.ringtoneUrl) {
-      try { URL.revokeObjectURL(alarmState.ringtoneUrl); } catch (_) {}
-      alarmState.ringtoneUrl = null;
-    }
-    if (window.JonathanModules?.voice?.stopSpeaking) {
-      window.JonathanModules.voice.stopSpeaking();
-    }
-    try {
-      if (navigator.vibrate) navigator.vibrate(0);
-    } catch (_) {}
-  }
-
-  function unbindShakeMotion() {
-    if (alarmState.motionBound && alarmState.motionHandler) {
-      window.removeEventListener('devicemotion', alarmState.motionHandler);
-      alarmState.motionBound = false;
-      alarmState.motionHandler = null;
-    }
-  }
+  let cachedAudioTracks = [];
+  let webAudioCtx = null;
+  let webChimeInterval = null;
+  let customAudioEl = null;
+  let customAudioUrl = null;
+  let activeMotionHandler = null;
+  let activeOverlayEl = null;
 
   function randInt(min, max) {
     return Math.floor(Math.random() * (max - min + 1)) + min;
@@ -497,795 +204,481 @@
         if (i % 2 === 0) {
           list.push({ prompt: `(${a} × ${b}) + ${c} = ?`, answer: a * b + c });
         } else {
-          const base = a * b + c;
-          list.push({ prompt: `${base} − ${c} + ${randInt(3, 9)}` });
-          const d = randInt(3, 9);
-          list[list.length - 1] = { prompt: `(${a} × ${b}) − ${d} = ?`, answer: a * b - d };
+          const d = randInt(3, 15);
+          list.push({ prompt: `(${a} × ${b}) − ${d} = ?`, answer: a * b - d });
         }
       }
     }
     return list;
   }
 
-  function normalizeTextForCompare(str) {
-    return String(str || '')
-      .toLowerCase()
-      .replace(/[^a-z0-9\u0C00-\u0C7F\s]/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
+  async function stopAllAlarmAudio() {
+    // 1) Silence Android native foreground alarm service
+    if (window.JonathanModules?.alarms?.stopNativeRinging) {
+      await window.JonathanModules.alarms.stopNativeRinging();
+    } else if (window.Capacitor?.Plugins?.JonathanAlarm?.stopRinging) {
+      try { await window.Capacitor.Plugins.JonathanAlarm.stopRinging(); } catch (_) {}
+    }
+
+    // 2) Silence web fallback chime & custom song
+    if (webChimeInterval) {
+      clearInterval(webChimeInterval);
+      webChimeInterval = null;
+    }
+    if (customAudioEl) {
+      try { customAudioEl.pause(); customAudioEl.src = ''; } catch (_) {}
+      customAudioEl = null;
+    }
+    if (customAudioUrl) {
+      try { URL.revokeObjectURL(customAudioUrl); } catch (_) {}
+      customAudioUrl = null;
+    }
+    if (activeMotionHandler) {
+      window.removeEventListener('devicemotion', activeMotionHandler);
+      activeMotionHandler = null;
+    }
   }
 
-  async function pickVerseForAlarm(difficulty, ctx) {
-    const cLang = window.JonathanLang?.getContentLang ? window.JonathanLang.getContentLang() : 'en';
-    let pool = [];
+  function playWebAlarmChimeOnce() {
     try {
-      const all = await ctx.db.getAll(ctx.STORES.VERSES);
-      const filtered = (all || []).filter((v) => (v.lang === 'te' ? 'te' : 'en') === cLang);
-      pool = filtered.length ? filtered : all;
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!webAudioCtx) webAudioCtx = new AC();
+      if (webAudioCtx.state === 'suspended') webAudioCtx.resume().catch(() => {});
+      const now = webAudioCtx.currentTime;
+      [659.25, 880, 1046.5].forEach((freq, i) => {
+        const osc = webAudioCtx.createOscillator();
+        const gain = webAudioCtx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(freq, now + i * 0.16);
+        gain.gain.setValueAtTime(0.001, now + i * 0.16);
+        gain.gain.exponentialRampToValueAtTime(0.18, now + i * 0.16 + 0.03);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.16 + 0.35);
+        osc.connect(gain);
+        gain.connect(webAudioCtx.destination);
+        osc.start(now + i * 0.16);
+        osc.stop(now + i * 0.16 + 0.38);
+      });
     } catch (_) {}
-    if (!pool || !pool.length) pool = FALLBACK_VERSES;
-
-    const sortedByLen = [...pool].sort((a, b) => (a.text || '').length - (b.text || '').length);
-    let slice = sortedByLen;
-    if (difficulty === 'easy') {
-      slice = sortedByLen.slice(0, Math.max(1, Math.ceil(sortedByLen.length * 0.4)));
-    } else if (difficulty === 'hard') {
-      slice = sortedByLen.slice(Math.floor(sortedByLen.length * 0.5));
-    }
-    return slice[Math.floor(Math.random() * slice.length)] || FALLBACK_VERSES[0];
   }
 
-  function formatCurrentClock() {
-    return new Date().toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
-  }
-
-  function speakSolvedMorningMessage() {
-    if (!window.JonathanModules?.voice?.speakWarm) return;
-    const voiceMod = window.JonathanModules.voice;
-    const isTe = window.JonathanLang?.isTeluguContent ? window.JonathanLang.isTeluguContent() : false;
-    const userName = voiceMod.getDisplayName ? voiceMod.getDisplayName() : (isTe ? 'మిత్రమా' : 'friend');
-    const rawGreeting = voiceMod.getMorningGreetingText
-      ? voiceMod.getMorningGreetingText().trim()
-      : (isTe
-          ? `శుభోదయం ${userName}. దేవుడు నిన్ను ఎంతో ప్రేమిస్తున్నాడు. లేచి మరో కొత్త రోజు కోసం ఆయనను స్తుతించు.`
-          : `Good morning ${userName}. God loves you so much. Get up and praise Him for another day.`);
-    const greetingSentence = /[.!?।]$/.test(rawGreeting) ? rawGreeting : `${rawGreeting}.`;
-    const mv = alarmState.morningVerse || FALLBACK_VERSES[0];
-    const cleanRef = (mv.reference || '').replace(/\s*\(KJV\)/i, '');
-    const fullLine = isTe
-      ? `${greetingSentence} నేటి వాక్యం, ${cleanRef}. ${mv.text}`
-      : `${greetingSentence} Here is your verse for today from ${cleanRef}. ${mv.text}`;
-    voiceMod.speakWarm(fullLine, { lang: isTe ? 'te-IN' : 'en-IN' });
-  }
-
-  function markAlarmSolved() {
-    alarmState.solved = true;
-    stopAlarmSound();
-    unbindShakeMotion();
-    renderAlarmOverlay();
-
-    if (!alarmState.muted) {
-      // Brief pause after stopping the ringtone so the spoken morning greeting + verse plays cleanly
-      setTimeout(() => {
-        if (alarmState.isOpen && alarmState.solved && !alarmState.muted) {
-          speakSolvedMorningMessage();
+  async function startFallbackAlarmSound(ringtoneMediaId, ctx) {
+    const rid = ringtoneMediaId || getDefaultRingtoneId();
+    if (rid && ctx?.db) {
+      try {
+        const item = await ctx.db.getById(ctx.STORES.MEDIA_LIBRARY, rid);
+        if (item?.blob) {
+          customAudioUrl = URL.createObjectURL(item.blob);
+          customAudioEl = new Audio(customAudioUrl);
+          customAudioEl.loop = true;
+          await customAudioEl.play();
+          return;
         }
-      }, 220);
+      } catch (_) {}
     }
+    playWebAlarmChimeOnce();
+    webChimeInterval = setInterval(playWebAlarmChimeOnce, 1800);
   }
 
-  function registerShakeHit() {
-    if (!alarmState.isOpen || alarmState.solved || alarmState.challenge !== 'shake') return;
-    alarmState.shakeCount += 1;
-    if (alarmState.shakeCount >= alarmState.shakeTarget) {
-      markAlarmSolved();
-      return;
-    }
-    const countEl = alarmState.overlayEl?.querySelector('#alarm-shake-num');
-    const fillEl = alarmState.overlayEl?.querySelector('#alarm-shake-fill');
-    if (countEl) countEl.textContent = `${alarmState.shakeCount} / ${alarmState.shakeTarget}`;
-    if (fillEl) fillEl.style.width = `${Math.min(100, Math.round((alarmState.shakeCount / alarmState.shakeTarget) * 100))}%`;
+  async function pickMorningVerse(ctx) {
+    try {
+      const all = ctx?.db ? await ctx.db.getAll(ctx.STORES.VERSES) : [];
+      const isTe = window.JonathanLang?.isTeluguContent?.() || false;
+      const pool = (all || []).filter((v) => (v.lang === 'te') === isTe);
+      const list = pool.length ? pool : all;
+      if (list && list.length) {
+        return list[Math.floor(Math.random() * list.length)];
+      }
+    } catch (_) {}
+    return {
+      reference: 'Psalm 118:24 (KJV)',
+      text: 'This is the day which the Lord hath made; we will rejoice and be glad in it.'
+    };
   }
 
-  function bindShakeMotion() {
-    unbindShakeMotion();
-    if (typeof window === 'undefined' || !('DeviceMotionEvent' in window)) return;
-    alarmState.motionHandler = (e) => {
-      const acc = e.accelerationIncludingGravity || e.acceleration;
-      if (!acc) return;
-      const mag = Math.sqrt((acc.x || 0) ** 2 + (acc.y || 0) ** 2 + (acc.z || 0) ** 2);
-      const now = Date.now();
-      if (mag > 19 && now - alarmState.lastShakeAt > 220) {
-        alarmState.lastShakeAt = now;
-        registerShakeHit();
+  function getNowClockStr() {
+    return new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  }
+
+  /* ============================================================
+     1. FULL-SCREEN ALARM CHALLENGE OVERLAY
+     ============================================================ */
+  async function launchAlarmChallenge(config, ctx) {
+    injectStyles();
+    if (activeOverlayEl) {
+      activeOverlayEl.remove();
+      activeOverlayEl = null;
+    }
+
+    const esc = ctx?.escapeHtml || ((s) => String(s || ''));
+    const challenge = config?.challenge || 'math';
+    const difficulty = config?.difficulty || 'medium';
+    const label = config?.slotName || config?.label || 'Morning Wake Up';
+    const isNativeRinging = Boolean(config?.isNativeRinging);
+    const isTest = Boolean(config?.isTest);
+
+    // If Android native alarm service isn't already ringing loudly, play in-app ringtone/chime
+    if (!isNativeRinging) {
+      startFallbackAlarmSound(config?.ringtoneMediaId || '', ctx);
+    }
+
+    const verseForMorning = await pickMorningVerse(ctx);
+    const problems = buildMathProblems(difficulty);
+    let mathIdx = 0;
+    const shakeTarget = difficulty === 'easy' ? 12 : difficulty === 'hard' ? 28 : 18;
+    let shakeCount = 0;
+    let dismissArmed = false;
+
+    const overlay = document.createElement('div');
+    overlay.id = 'jonathan-alarm-overlay';
+    overlay.className = 'alarm-overlay';
+    document.body.appendChild(overlay);
+    activeOverlayEl = overlay;
+
+    const closeOverlay = async () => {
+      await stopAllAlarmAudio();
+      if (overlay.parentNode) overlay.remove();
+      if (activeOverlayEl === overlay) activeOverlayEl = null;
+    };
+
+    const showSuccessScreen = async () => {
+      await stopAllAlarmAudio();
+      const name = window.JonathanModules?.voice?.getDisplayName?.() || 'friend';
+      const isTe = window.JonathanLang?.isTeluguContent?.() || false;
+      const greeting = isTe ? `శుభోదయం ${name}! దేవుడు ఈరోజు నిన్ను దీవించును గాక.` : `Good morning ${name}! God bless your day ahead.`;
+
+      overlay.innerHTML = `
+        <div style="margin:auto;width:100%;max-width:480px;">
+          <div class="alarm-card-glass" style="text-align:center;">
+            <div style="font-size:2.4rem;margin-bottom:6px;">🌅</div>
+            <h2 style="color:#1e3a8a;font-size:1.35rem;margin-bottom:8px;">${esc(greeting)}</h2>
+            <p style="font-size:0.95rem;line-height:1.55;color:#1e293b;background:#eff6ff;padding:14px;border-radius:12px;margin:12px 0;">
+              “${esc(verseForMorning.text)}”
+              <br/><strong style="display:inline-block;margin-top:6px;color:#1e3a8a;">— ${esc(verseForMorning.reference)}</strong>
+            </p>
+            <button type="button" id="btn-alarm-done-close" class="btn btn-primary" style="width:100%;padding:12px;">
+              ☀️ Start My Day
+            </button>
+          </div>
+        </div>
+      `;
+
+      overlay.querySelector('#btn-alarm-done-close')?.addEventListener('click', () => {
+        if (window.JonathanModules?.voice?.stopSpeaking) window.JonathanModules.voice.stopSpeaking();
+        closeOverlay();
+      });
+
+      if (window.JonathanModules?.voice?.speakWarm) {
+        window.JonathanModules.voice.speakWarm(`${greeting} ${verseForMorning.text}`);
       }
     };
-    window.addEventListener('devicemotion', alarmState.motionHandler);
-    alarmState.motionBound = true;
-  }
 
-  function renderAlarmOverlay() {
-    const overlay = ensureAlarmOverlay();
-    const ctx = alarmState.ctx;
-    if (!ctx || !alarmState.isOpen) return;
-
-    let bodyHtml = '';
-
-    const userName = window.JonathanModules?.voice?.getDisplayName
-      ? window.JonathanModules.voice.getDisplayName()
-      : 'friend';
-    const spokenLine = window.JonathanModules?.voice?.getMorningGreetingText
-      ? window.JonathanModules.voice.getMorningGreetingText()
-      : `Good morning ${userName}. God loves you so much. Get up and praise Him for another day.`;
-
-    if (alarmState.solved) {
-      const mv = alarmState.morningVerse || FALLBACK_VERSES[0];
-      const isTe = window.JonathanLang?.isTeluguContent ? window.JonathanLang.isTeluguContent() : false;
-      bodyHtml = `
-        <section class="alarm-card" style="text-align:center;">
-          <div style="font-size:2.4rem;">🌅</div>
-          <div style="font-size:1.2rem;font-weight:700;">${isTe ? `శుభోదయం, ${ctx.escapeHtml(userName)}!` : `Good morning, ${ctx.escapeHtml(userName)}!`}</div>
-          <p style="font-size:0.9rem;color:#fef08a;font-style:italic;line-height:1.5;">“${ctx.escapeHtml(spokenLine)}”</p>
-          <div style="font-size:0.78rem;color:#cbd5e1;margin-top:2px;">${isTe ? 'నేటి బైబిల్ వాక్యం:' : 'Verse of the Day:'}</div>
-          <div class="alarm-verse-target" style="text-align:left;">
-            “${ctx.escapeHtml(mv.text)}”
-            <div style="margin-top:6px;font-family:system-ui,sans-serif;font-size:0.8rem;font-weight:700;color:#fde68a;">
-              — ${ctx.escapeHtml(mv.reference)}
-            </div>
+    const renderChallenge = (errMsg = '') => {
+      let bodyHtml = '';
+      if (challenge === 'math') {
+        const cur = problems[mathIdx];
+        bodyHtml = `
+          <div style="font-size:0.8rem;font-weight:700;color:#64748b;text-transform:uppercase;">
+            Math Challenge • Problem ${mathIdx + 1} of ${problems.length}
           </div>
-          <div style="display:flex;gap:8px;">
-            <button type="button" class="alarm-ghost-btn" id="alarm-replay-verse" style="flex:1;padding:10px;">🔊 ${isTe ? 'మళ్ళీ విను' : 'Replay Greeting & Verse'}</button>
-            <button type="button" class="alarm-primary-btn" id="alarm-done-btn" style="flex:1;">${isTe ? 'రోజు మొదలుపెట్టు →' : 'Start My Day →'}</button>
+          <div class="alarm-math-eq">${esc(cur.prompt)}</div>
+          ${errMsg ? `<div style="color:#b91c1c;font-size:0.84rem;font-weight:600;margin-bottom:8px;">${esc(errMsg)}</div>` : ''}
+          <form id="alarm-math-form" style="display:flex;gap:8px;">
+            <input id="alarm-math-input" class="form-input" type="number" inputmode="numeric" placeholder="Answer..." required style="flex:1;font-size:1.15rem;font-weight:700;" />
+            <button type="submit" class="btn btn-primary">Check</button>
+          </form>
+        `;
+      } else if (challenge === 'verse') {
+        const targetSnippet = (verseForMorning.text || '').split(/\s+/).slice(0, difficulty === 'easy' ? 6 : difficulty === 'hard' ? 14 : 9).join(' ');
+        bodyHtml = `
+          <div style="font-size:0.8rem;font-weight:700;color:#64748b;text-transform:uppercase;margin-bottom:6px;">
+            Type This Verse to Dismiss
           </div>
-        </section>
-      `;
-    } else if (alarmState.challenge === 'math') {
-      const prob = alarmState.mathProblems[alarmState.mathIndex] || { prompt: '7 + 5 = ?', answer: 12 };
-      bodyHtml = `
-        <form id="alarm-math-form" class="alarm-card" autocomplete="off">
-          <div class="alarm-step-pill">
-            Math Challenge (${ctx.escapeHtml(alarmState.difficulty)}) • Problem ${alarmState.mathIndex + 1} of ${alarmState.mathProblems.length}
+          <div style="background:#eff6ff;padding:12px;border-radius:10px;font-weight:600;color:#1e3a8a;margin-bottom:10px;line-height:1.5;">
+            ${esc(targetSnippet)}
           </div>
-          <div class="alarm-question">${ctx.escapeHtml(prob.prompt)}</div>
-          <input
-            id="alarm-math-input"
-            class="alarm-input"
-            type="number"
-            inputmode="numeric"
-            required
-            placeholder="Type your answer..."
-            autofocus
-          />
-          <div class="alarm-error-msg" id="alarm-err-box">${ctx.escapeHtml(alarmState.mathError)}</div>
-          <button type="submit" class="alarm-primary-btn">Check Answer</button>
-        </form>
-      `;
-    } else if (alarmState.challenge === 'verse') {
-      const vt = alarmState.verseTarget || FALLBACK_VERSES[0];
-      const targetNorm = normalizeTextForCompare(vt.text);
-      const inputNorm = normalizeTextForCompare(alarmState.verseInput);
-      const pct = targetNorm.length
-        ? Math.min(100, Math.round((inputNorm.length / targetNorm.length) * 100))
-        : 0;
-
-      bodyHtml = `
-        <form id="alarm-verse-form" class="alarm-card" autocomplete="off">
-          <div class="alarm-step-pill">Type the Bible Verse (${ctx.escapeHtml(alarmState.difficulty)})</div>
-          <div class="alarm-verse-target">
-            ${ctx.escapeHtml(vt.text)}
-            <div style="margin-top:6px;font-family:system-ui,sans-serif;font-size:0.78rem;color:#93c5fd;">
-              — ${ctx.escapeHtml(vt.reference)}
-            </div>
+          ${errMsg ? `<div style="color:#b91c1c;font-size:0.84rem;font-weight:600;margin-bottom:8px;">${esc(errMsg)}</div>` : ''}
+          <form id="alarm-verse-form">
+            <input id="alarm-verse-input" class="form-input" type="text" placeholder="Type the words above..." autocomplete="off" required style="margin-bottom:10px;" />
+            <button type="submit" class="btn btn-primary" style="width:100%;">✅ Confirm Verse</button>
+          </form>
+        `;
+      } else {
+        const pct = Math.min(100, Math.round((shakeCount / shakeTarget) * 100));
+        bodyHtml = `
+          <div style="font-size:0.8rem;font-weight:700;color:#64748b;text-transform:uppercase;">
+            Shake Phone Challenge (${shakeCount} / ${shakeTarget})
           </div>
-          <div class="alarm-progress-track">
-            <div class="alarm-progress-fill" id="alarm-verse-fill" style="width:${pct}%;"></div>
+          <div class="alarm-shake-bar-bg">
+            <div class="alarm-shake-bar-fill" style="width:${pct}%;"></div>
           </div>
-          <textarea
-            id="alarm-verse-input"
-            class="alarm-input"
-            style="min-height:92px;resize:none;"
-            placeholder="Type the verse above (paste is disabled)..."
-          >${ctx.escapeHtml(alarmState.verseInput)}</textarea>
-          <div class="alarm-error-msg" id="alarm-err-box">${ctx.escapeHtml(alarmState.verseError)}</div>
-          <button type="submit" class="alarm-primary-btn">Verify &amp; Stop Alarm</button>
-        </form>
-      `;
-    } else {
-      const pct = Math.min(100, Math.round((alarmState.shakeCount / alarmState.shakeTarget) * 100));
-      bodyHtml = `
-        <section class="alarm-card">
-          <div class="alarm-step-pill">Shake Challenge (${ctx.escapeHtml(alarmState.difficulty)})</div>
-          <p style="font-size:0.88rem;color:#cbd5e1;text-align:center;">
-            Shake your phone vigorously until the bar fills—or tap the button below rapidly if testing on desktop.
-          </p>
-          <div class="alarm-shake-counter" id="alarm-shake-num">${alarmState.shakeCount} / ${alarmState.shakeTarget}</div>
-          <div class="alarm-progress-track">
-            <div class="alarm-progress-fill" id="alarm-shake-fill" style="width:${pct}%;"></div>
-          </div>
-          <button type="button" class="alarm-primary-btn" id="alarm-manual-shake-btn">📳 Shake / Tap Rapidly!</button>
-        </section>
-      `;
-    }
-
-    overlay.innerHTML = `
-      <div class="alarm-inner">
-        <div class="alarm-top-row">
-          <span class="alarm-badge ${alarmState.solved ? 'solved' : ''}">
-            ${alarmState.solved ? '✅ Alarm Off' : '⏰ Alarm Preview Ringing'}
-          </span>
-          <div style="display:flex;gap:6px;">
-            ${
-              !alarmState.solved
-                ? `<button type="button" class="alarm-ghost-btn" id="alarm-mute-btn">
-                     ${alarmState.muted ? '🔇 Muted' : '🔊 Sound On'}
-                   </button>`
-                : ''
-            }
-            <button type="button" class="alarm-ghost-btn" id="alarm-exit-preview">✕ Close</button>
-          </div>
-        </div>
-
-        <div class="alarm-clock-box">
-          <div class="alarm-big-time">${formatCurrentClock()}</div>
-          <div class="alarm-slot-label">${ctx.escapeHtml(alarmState.slotName)}</div>
-          ${
-            !alarmState.solved
-              ? `<p id="alarm-ringing-sub" style="font-size:0.82rem;color:#cbd5e1;margin-top:6px;">${
-                  alarmState.ringtoneTitle
-                    ? `🎵 Playing: ${ctx.escapeHtml(alarmState.ringtoneTitle)}`
-                    : '🔔 Solve the challenge to hear your morning greeting &amp; verse'
-                }</p>`
-              : ''
-          }
-        </div>
-
-        ${bodyHtml}
-      </div>
-    `;
-
-    // Bind Overlay Events
-    const closeBtn = overlay.querySelector('#alarm-exit-preview');
-    if (closeBtn) closeBtn.addEventListener('click', closeAlarmChallenge);
-
-    const doneBtn = overlay.querySelector('#alarm-done-btn');
-    if (doneBtn) doneBtn.addEventListener('click', closeAlarmChallenge);
-
-    const replayBtn = overlay.querySelector('#alarm-replay-verse');
-    if (replayBtn) {
-      replayBtn.addEventListener('click', () => {
-        speakSolvedMorningMessage();
-      });
-    }
-
-    const muteBtn = overlay.querySelector('#alarm-mute-btn');
-    if (muteBtn) {
-      muteBtn.addEventListener('click', () => {
-        alarmState.muted = !alarmState.muted;
-        if (alarmState.muted) stopAlarmSound();
-        else startAlarmSound();
-        renderAlarmOverlay();
-      });
-    }
-
-    const mathForm = overlay.querySelector('#alarm-math-form');
-    if (mathForm) {
-      const inp = overlay.querySelector('#alarm-math-input');
-      if (inp) setTimeout(() => inp.focus(), 50);
-      mathForm.addEventListener('submit', (e) => {
-        e.preventDefault();
-        const prob = alarmState.mathProblems[alarmState.mathIndex];
-        const val = Number((inp?.value || '').trim());
-        if (val === prob.answer) {
-          alarmState.mathError = '';
-          alarmState.mathIndex += 1;
-          if (alarmState.mathIndex >= alarmState.mathProblems.length) {
-            markAlarmSolved();
-          } else {
-            renderAlarmOverlay();
-          }
-        } else {
-          alarmState.mathError = 'Not quite — try again!';
-          const errEl = overlay.querySelector('#alarm-err-box');
-          if (errEl) errEl.textContent = alarmState.mathError;
-          mathForm.classList.remove('shake-wrong');
-          void mathForm.offsetWidth;
-          mathForm.classList.add('shake-wrong');
-          if (inp) { inp.value = ''; inp.focus(); }
-        }
-      });
-    }
-
-    const verseForm = overlay.querySelector('#alarm-verse-form');
-    if (verseForm) {
-      const inp = overlay.querySelector('#alarm-verse-input');
-      const vt = alarmState.verseTarget || FALLBACK_VERSES[0];
-      const targetNorm = normalizeTextForCompare(vt.text);
-
-      if (inp) {
-        inp.addEventListener('paste', (e) => {
-          e.preventDefault();
-          alarmState.verseError = 'Typing wakes up your brain — paste is disabled!';
-          const errEl = overlay.querySelector('#alarm-err-box');
-          if (errEl) errEl.textContent = alarmState.verseError;
-        });
-        inp.addEventListener('input', () => {
-          alarmState.verseInput = inp.value;
-          const pct = targetNorm.length
-            ? Math.min(100, Math.round((normalizeTextForCompare(inp.value).length / targetNorm.length) * 100))
-            : 0;
-          const fill = overlay.querySelector('#alarm-verse-fill');
-          if (fill) fill.style.width = `${pct}%`;
-        });
+          <p class="muted" style="font-size:0.84rem;margin-bottom:10px;">Shake your phone briskly—or tap the button below to wake up.</p>
+          <button type="button" id="btn-alarm-shake-tap" class="btn btn-primary" style="width:100%;">
+            📳 Shake / Tap (${shakeTarget - shakeCount} left)
+          </button>
+        `;
       }
 
-      verseForm.addEventListener('submit', (e) => {
-        e.preventDefault();
-        const typedNorm = normalizeTextForCompare(inp?.value || '');
-        if (typedNorm === targetNorm) {
-          markAlarmSolved();
-        } else {
-          alarmState.verseError = 'Check your spelling — punctuation & capitalization do not matter.';
-          const errEl = overlay.querySelector('#alarm-err-box');
-          if (errEl) errEl.textContent = alarmState.verseError;
-          verseForm.classList.remove('shake-wrong');
-          void verseForm.offsetWidth;
-          verseForm.classList.add('shake-wrong');
+      overlay.innerHTML = `
+        <div class="alarm-top-bar">
+          <span class="alarm-live-badge">🔔 ${isTest ? 'TEST RING' : 'RINGING NOW'}</span>
+          <button type="button" id="btn-alarm-dismiss-x" class="alarm-close-x ${dismissArmed ? 'armed' : ''}">
+            ${isTest ? '✕ Close' : dismissArmed ? 'Tap Again to Stop' : '✕ Stop'}
+          </button>
+        </div>
+
+        <div class="alarm-clock-big">${esc(getNowClockStr())}</div>
+        <div class="alarm-label-big">${esc(label)}</div>
+
+        <div class="alarm-card-glass">${bodyHtml}</div>
+
+        <div class="alarm-snooze-row">
+          <button type="button" id="btn-alarm-snooze-5" class="alarm-snooze-btn">😴 Snooze 5 min</button>
+          <button type="button" id="btn-alarm-snooze-10" class="alarm-snooze-btn">😴 Snooze 10 min</button>
+        </div>
+      `;
+
+      overlay.querySelector('#btn-alarm-dismiss-x')?.addEventListener('click', () => {
+        if (isTest || dismissArmed) {
+          closeOverlay();
+          return;
+        }
+        dismissArmed = true;
+        renderChallenge();
+      });
+
+      overlay.querySelector('#btn-alarm-snooze-5')?.addEventListener('click', async () => {
+        await closeOverlay();
+        if (window.JonathanModules?.alarms?.snoozeAlarm) {
+          await window.JonathanModules.alarms.snoozeAlarm(config, 5, ctx);
         }
       });
-    }
 
-    const manualShakeBtn = overlay.querySelector('#alarm-manual-shake-btn');
-    if (manualShakeBtn) {
-      manualShakeBtn.addEventListener('click', registerShakeHit);
-    }
-  }
+      overlay.querySelector('#btn-alarm-snooze-10')?.addEventListener('click', async () => {
+        await closeOverlay();
+        if (window.JonathanModules?.alarms?.snoozeAlarm) {
+          await window.JonathanModules.alarms.snoozeAlarm(config, 10, ctx);
+        }
+      });
 
-  async function launchAlarmChallenge(options, ctx) {
-    alarmState.ctx = ctx;
-    alarmState.slotName = options?.slotName || 'Morning Wake Up';
-    alarmState.challenge = options?.challenge || 'math';
-    alarmState.difficulty = options?.difficulty || 'medium';
-    alarmState.ringtoneMediaId = options?.ringtoneMediaId || '';
-    alarmState.ringtoneTitle = '';
-    alarmState.muted = false;
-    alarmState.solved = false;
-    alarmState.mathIndex = 0;
-    alarmState.mathError = '';
-    alarmState.verseInput = '';
-    alarmState.verseError = '';
-    alarmState.shakeCount = 0;
-    alarmState.lastShakeAt = 0;
+      if (challenge === 'math') {
+        const inp = overlay.querySelector('#alarm-math-input');
+        if (inp) setTimeout(() => inp.focus(), 50);
+        overlay.querySelector('#alarm-math-form')?.addEventListener('submit', (e) => {
+          e.preventDefault();
+          const val = Number(inp?.value);
+          if (val === problems[mathIdx].answer) {
+            mathIdx += 1;
+            if (mathIdx >= problems.length) showSuccessScreen();
+            else renderChallenge();
+          } else {
+            renderChallenge('Not quite — try that problem again!');
+          }
+        });
+      } else if (challenge === 'verse') {
+        const targetWords = (verseForMorning.text || '')
+          .split(/\s+/)
+          .slice(0, difficulty === 'easy' ? 6 : difficulty === 'hard' ? 14 : 9)
+          .join(' ')
+          .toLowerCase()
+          .replace(/[^\p{L}\p{M}\p{N}\s]/gu, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const inp = overlay.querySelector('#alarm-verse-input');
+        if (inp) setTimeout(() => inp.focus(), 50);
+        overlay.querySelector('#alarm-verse-form')?.addEventListener('submit', (e) => {
+          e.preventDefault();
+          const typed = String(inp?.value || '')
+            .toLowerCase()
+            .replace(/[^\p{L}\p{M}\p{N}\s]/gu, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (typed === targetWords || (typed.length >= Math.floor(targetWords.length * 0.8) && targetWords.includes(typed.slice(0, 10)))) {
+            showSuccessScreen();
+          } else {
+            renderChallenge('Almost there — match the verse text above.');
+          }
+        });
+      } else {
+        const stepShake = () => {
+          shakeCount += 1;
+          if (shakeCount >= shakeTarget) showSuccessScreen();
+          else renderChallenge();
+        };
+        overlay.querySelector('#btn-alarm-shake-tap')?.addEventListener('click', stepShake);
+        if (!activeMotionHandler) {
+          let lastShakeTs = 0;
+          activeMotionHandler = (ev) => {
+            const acc = ev.accelerationIncludingGravity || ev.acceleration;
+            if (!acc) return;
+            const mag = Math.sqrt((acc.x || 0) ** 2 + (acc.y || 0) ** 2 + (acc.z || 0) ** 2);
+            const nowTs = Date.now();
+            if (mag > 18 && nowTs - lastShakeTs > 260) {
+              lastShakeTs = nowTs;
+              stepShake();
+            }
+          };
+          window.addEventListener('devicemotion', activeMotionHandler);
+        }
+      }
+    };
 
-    alarmState.morningVerse = await pickVerseForAlarm('easy', ctx);
-
-    if (alarmState.challenge === 'math') {
-      alarmState.mathProblems = buildMathProblems(alarmState.difficulty);
-    } else if (alarmState.challenge === 'verse') {
-      alarmState.verseTarget = await pickVerseForAlarm(alarmState.difficulty, ctx);
-    } else {
-      alarmState.shakeTarget =
-        alarmState.difficulty === 'easy' ? 12 : alarmState.difficulty === 'hard' ? 35 : 22;
-      bindShakeMotion();
-    }
-
-    const overlay = ensureAlarmOverlay();
-    alarmState.isOpen = true;
-    overlay.classList.add('open');
-    document.body.style.overflow = 'hidden';
-    renderAlarmOverlay();
-    startAlarmSound();
-  }
-
-  function closeAlarmChallenge() {
-    stopAlarmSound();
-    unbindShakeMotion();
-    alarmState.isOpen = false;
-    if (alarmState.overlayEl) {
-      alarmState.overlayEl.classList.remove('open');
-      alarmState.overlayEl.innerHTML = '';
-    }
-    document.body.style.overflow = '';
+    renderChallenge();
   }
 
   /* ============================================================
-     2. SINGLE-FILE BACKUP EXPORT & IMPORT (ALL 7 LOCAL TABLES)
+     2. RINGTONES & FULL OFFLINE BACKUP / RESTORE
      ============================================================ */
-  const backupState = {
-    includeMediaBlobs: true,
-    busy: false,
-    pendingImport: null, // { fileName, data, summary }
-    previewChallenge: 'math',
-    previewDifficulty: 'medium'
-  };
-
-  function blobToDataUrl(blob) {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(blob);
-    });
+  function getDefaultRingtoneId() {
+    try { return localStorage.getItem(DEFAULT_RINGTONE_KEY) || ''; } catch (_) { return ''; }
   }
 
-  function dataUrlToBlob(dataUrl, fallbackMime = 'application/octet-stream') {
-    const parts = String(dataUrl || '').split(',');
-    if (parts.length < 2) return null;
-    const mimeMatch = parts[0].match(/:(.*?);/);
-    const mime = (mimeMatch && mimeMatch[1]) || fallbackMime;
-    const binary = atob(parts[1]);
-    const len = binary.length;
-    const bytes = new Uint8Array(len);
-    for (let i = 0; i < len; i++) bytes[i] = binary.charCodeAt(i);
-    return new Blob([bytes], { type: mime });
+  function setDefaultRingtoneId(id) {
+    try { localStorage.setItem(DEFAULT_RINGTONE_KEY, String(id || '')); } catch (_) {}
   }
 
-  async function exportAllData(ctx) {
-    backupState.busy = true;
-    ctx.rerender();
+  function getAvailableRingtones() {
+    return cachedAudioTracks;
+  }
 
+  async function exportBackupJson(ctx) {
     try {
+      const storesData = {};
+      const textStores = [
+        ctx.STORES.SLOTS,
+        ctx.STORES.SLOT_ATTACHMENTS,
+        ctx.STORES.DIARY_ENTRIES,
+        ctx.STORES.TIMER_SESSIONS,
+        ctx.STORES.VERSES,
+        ctx.STORES.STORIES
+      ];
+      for (const sName of textStores) {
+        storesData[sName] = await ctx.db.getAll(sName);
+      }
+      const lsData = {};
+      BACKUP_LS_KEYS.forEach((k) => {
+        const v = localStorage.getItem(k);
+        if (v !== null) lsData[k] = v;
+      });
+
       const payload = {
-        app: 'Jonathan Daily Companion',
-        formatVersion: 1,
+        app: 'Jonathan',
+        backupVersion: 2,
         exportedAt: new Date().toISOString(),
-        includesMediaBlobs: backupState.includeMediaBlobs,
-        tables: {},
-        preferences: {}
+        stores: storesData,
+        localStorage: lsData
       };
 
-      for (const storeName of Object.values(ctx.STORES)) {
-        const rows = await ctx.db.getAll(storeName);
-        if (storeName === ctx.STORES.MEDIA_LIBRARY) {
-          const serialized = [];
-          for (const item of rows) {
-            const copy = { ...item };
-            if (backupState.includeMediaBlobs && item.blob) {
-              try {
-                copy.blobDataUrl = await blobToDataUrl(item.blob);
-              } catch (_) {
-                copy.blobDataUrl = null;
-              }
-            }
-            delete copy.blob;
-            serialized.push(copy);
-          }
-          payload.tables[storeName] = serialized;
-        } else {
-          payload.tables[storeName] = rows;
-        }
-      }
-
-      ['jonathan_lang_v1', 'jonathan_alarms_v1', 'jonathan_notif_prefs_v1', 'jonathan_alarm_ringtone_v1', 'jonathan_profile_v1', 'jonathan_nav_state_v1', 'jonathan_word_ui_v1', 'jonathan_word_subtab_v1', 'jonathan_slot_checks_v1', 'jonathan_prayers_v1', 'jonathan_daily_checkin_v1'].forEach((k) => {
-        try {
-          const v = localStorage.getItem(k);
-          if (v !== null) payload.preferences[k] = v;
-        } catch (_) {}
-      });
-
-      const jsonStr = JSON.stringify(payload, null, 2);
-      const blob = new Blob([jsonStr], { type: 'application/json' });
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
-      const today = new Date().toISOString().slice(0, 10);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `jonathan-backup-${today}.json`;
+      a.download = `jonathan-backup-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(a);
       a.click();
-      document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(url), 4000);
-
-      ctx.showToast('Backup file downloaded!');
-    } catch (_) {
-      ctx.showToast('Backup failed — try unchecking large media files.');
-    } finally {
-      backupState.busy = false;
-      ctx.rerender();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      ctx.showToast('💾 Backup JSON exported!');
+    } catch (err) {
+      ctx.showToast('Export failed: ' + String(err?.message || err));
     }
   }
 
-  async function restoreBackupData(mode, ctx) {
-    if (!backupState.pendingImport || !backupState.pendingImport.data) return;
-    backupState.busy = true;
-    ctx.rerender();
-
+  async function importBackupFile(file, ctx) {
     try {
-      const data = backupState.pendingImport.data;
-      const tables = data.tables || {};
-
-      for (const storeName of Object.values(ctx.STORES)) {
-        const incoming = Array.isArray(tables[storeName]) ? tables[storeName] : [];
-        if (mode === 'replace') {
-          await ctx.db.clear(storeName);
-        }
-        for (const rawItem of incoming) {
-          if (!rawItem || !rawItem.id) continue;
-          if (storeName === ctx.STORES.MEDIA_LIBRARY) {
-            const copy = { ...rawItem };
-            if (copy.blobDataUrl) {
-              copy.blob = dataUrlToBlob(copy.blobDataUrl, copy.mimeType || 'application/octet-stream');
-            }
-            delete copy.blobDataUrl;
-            if (!copy.blob && mode === 'merge') {
-              const existing = await ctx.db.getById(storeName, copy.id);
-              if (existing && existing.blob) copy.blob = existing.blob;
-            }
-            await ctx.db.put(storeName, copy);
-          } else {
-            await ctx.db.put(storeName, rawItem);
-          }
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object' || !parsed.stores) {
+        ctx.showToast('Invalid Jonathan backup file.');
+        return;
+      }
+      for (const [sName, rows] of Object.entries(parsed.stores)) {
+        if (!Array.isArray(rows)) continue;
+        for (const row of rows) {
+          if (row && row.id) await ctx.db.put(sName, row);
         }
       }
-
-      if (data.preferences && typeof data.preferences === 'object') {
-        Object.entries(data.preferences).forEach(([k, v]) => {
-          try { localStorage.setItem(k, String(v)); } catch (_) {}
-        });
+      if (parsed.localStorage && typeof parsed.localStorage === 'object') {
+        for (const [k, v] of Object.entries(parsed.localStorage)) {
+          if (typeof v === 'string') localStorage.setItem(k, v);
+        }
       }
-
-      if (window.JonathanLang?.reload) window.JonathanLang.reload();
-      backupState.pendingImport = null;
       await ctx.refreshData();
       ctx.rerender();
-      ctx.showToast(mode === 'replace' ? 'Backup restored (replaced all)!' : 'Backup merged safely!');
-    } catch (_) {
-      ctx.showToast('Could not restore backup file.');
-    } finally {
-      backupState.busy = false;
-      ctx.rerender();
+      ctx.showToast('✅ Backup restored successfully!');
+    } catch (err) {
+      ctx.showToast('Restore failed: ' + String(err?.message || err));
     }
   }
 
-  /* ============================================================
-     3. RENDER & BIND MORE -> TOOLS CARDS
-     ============================================================ */
   function renderSystemTools(ctx) {
-    injectStyles();
-    const pending = backupState.pendingImport;
-
-    const importPreviewHtml = pending
-      ? `
-        <div class="backup-preview-box">
-          <div style="font-weight:700;color:var(--primary);margin-bottom:4px;">
-            Ready to restore: ${ctx.escapeHtml(pending.fileName)}
-          </div>
-          <div class="muted" style="font-size:0.8rem;margin-bottom:8px;">
-            ${pending.summary}
-          </div>
-          <div class="btn-row" style="margin-top:8px;">
-            <button type="button" class="btn btn-primary" id="btn-backup-import-merge" ${backupState.busy ? 'disabled' : ''}>
-              Merge (Keep Existing)
-            </button>
-            <button type="button" class="btn btn-danger" id="btn-backup-import-replace" ${backupState.busy ? 'disabled' : ''}>
-              Replace All
-            </button>
-            <button type="button" class="btn btn-soft" id="btn-backup-import-cancel">Cancel</button>
-          </div>
-        </div>
-      `
-      : '';
+    const esc = ctx.escapeHtml;
+    const defRing = getDefaultRingtoneId();
 
     return `
       <section class="card">
         <div class="card-header">
-          <h2 class="card-title">${window.JonathanLang ? window.JonathanLang.t('backup_title', '💾 Backup Export & Import') : '💾 Backup Export &amp; Import'}</h2>
-          <span class="badge-ok">100% Local</span>
-        </div>
-        <p class="muted" style="font-size:0.86rem;">
-          Save all your slots, diary entries, timer history, verses, stories, and media into a single file so you can move phones or recover anytime.
-        </p>
-
-        <label class="backup-check-row">
-          <input type="checkbox" id="chk-backup-media" ${backupState.includeMediaBlobs ? 'checked' : ''} />
-          <span>Include attached photos, videos &amp; songs in export file</span>
-        </label>
-
-        <div class="btn-row">
-          <button type="button" class="btn btn-primary" id="btn-backup-export" ${backupState.busy ? 'disabled' : ''}>
-            ${backupState.busy ? 'Working...' : '⬇️ Export Backup (.json)'}
-          </button>
-
-          <label class="backup-file-label" for="inp-backup-import">
-            ⬆️ Import Backup
-          </label>
-          <input id="inp-backup-import" class="backup-file-hidden" type="file" accept=".json,application/json" />
+          <h2 class="card-title">🎵 Default Alarm Ringtone &amp; Backup</h2>
         </div>
 
-        ${importPreviewHtml}
-      </section>
-
-      <section class="card">
-        <div class="card-header">
-          <h2 class="card-title">${window.JonathanLang ? window.JonathanLang.t('alarm_preview_title', '⏰ Alarm Challenge Preview') : '⏰ Alarm Challenge Preview'}</h2>
-          <span class="badge-ok">Interactive</span>
-        </div>
-        <p class="muted" style="font-size:0.86rem;margin-bottom:10px;">
-          Test your morning wake-up challenges right now in the browser. (Native lock-screen wake-up alarm connects in Phase 4.)
-        </p>
-
-        <div class="form-group" style="margin-bottom:10px;">
-          <label class="form-label" for="default-alarm-ringtone">🎵 Default Alarm Ringtone / Music</label>
-          <select id="default-alarm-ringtone" class="form-select">
-            <option value="" ${!getDefaultRingtoneId() ? 'selected' : ''}>🔔 Built-in Warm Chime (Greeting plays after challenge)</option>
-            ${(alarmState.songsCache || [])
-              .map(
-                (s) => `<option value="${ctx.escapeHtml(s.id)}" ${getDefaultRingtoneId() === s.id ? 'selected' : ''}>🎵 ${ctx.escapeHtml(s.title)}</option>`
-              )
+        <div class="form-group">
+          <label class="form-label" for="sel-default-alarm-ringtone">Default In-App Ringtone</label>
+          <select id="sel-default-alarm-ringtone" class="form-select">
+            <option value="" ${!defRing ? 'selected' : ''}>🔔 Built-in Warm Chime (Native Android uses phone alarm tone)</option>
+            ${cachedAudioTracks
+              .map((t) => `<option value="${esc(t.id)}" ${defRing === t.id ? 'selected' : ''}>🎵 ${esc(t.title)}</option>`)
               .join('')}
           </select>
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;flex-wrap:wrap;">
-            <label class="backup-file-label" for="inp-upload-alarm-ringtone" style="padding:7px 11px;font-size:0.78rem;">
-              ➕ Upload Audio Ringtone
-            </label>
-            <input id="inp-upload-alarm-ringtone" class="backup-file-hidden" type="file" accept="audio/*" />
-            <span class="muted" style="font-size:0.74rem;">Ringtone stops when solved — then Jonathan greets you &amp; reads your verse!</span>
-          </div>
         </div>
 
-        <div class="time-grid form-group" style="margin-bottom:10px;">
-          <div>
-            <label class="form-label" for="preview-alarm-type">Challenge</label>
-            <select id="preview-alarm-type" class="form-select">
-              <option value="math" ${backupState.previewChallenge === 'math' ? 'selected' : ''}>Math Problems</option>
-              <option value="verse" ${backupState.previewChallenge === 'verse' ? 'selected' : ''}>Type a Bible Verse</option>
-              <option value="shake" ${backupState.previewChallenge === 'shake' ? 'selected' : ''}>Shake Phone</option>
-            </select>
-          </div>
-          <div>
-            <label class="form-label" for="preview-alarm-diff">Difficulty</label>
-            <select id="preview-alarm-diff" class="form-select">
-              <option value="easy" ${backupState.previewDifficulty === 'easy' ? 'selected' : ''}>Easy</option>
-              <option value="medium" ${backupState.previewDifficulty === 'medium' ? 'selected' : ''}>Medium</option>
-              <option value="hard" ${backupState.previewDifficulty === 'hard' ? 'selected' : ''}>Hard</option>
-            </select>
-          </div>
+        <div class="btn-row" style="margin-top:6px;">
+          <button type="button" id="btn-tools-export-backup" class="btn btn-primary" style="flex:1;">💾 Export Backup (.json)</button>
+          <button type="button" id="btn-tools-import-backup" class="btn btn-soft" style="flex:1;">📥 Restore Backup</button>
+          <input type="file" id="inp-tools-import-file" accept=".json,application/json" style="display:none;" />
         </div>
-
-        <button type="button" class="btn btn-primary" id="btn-preview-alarm-launch" style="width:100%;">
-          ${window.JonathanLang ? window.JonathanLang.t('alarm_test_now', '🔔 Test Alarm Challenge Now') : '🔔 Test Alarm Challenge Now'}
-        </button>
       </section>
     `;
   }
 
   function bindSystemTools(container, ctx) {
-    const chk = container.querySelector('#chk-backup-media');
-    if (chk) {
-      chk.addEventListener('change', () => {
-        backupState.includeMediaBlobs = chk.checked;
+    const ringSel = container.querySelector('#sel-default-alarm-ringtone');
+    if (ringSel) {
+      ringSel.addEventListener('change', () => {
+        setDefaultRingtoneId(ringSel.value);
+        ctx.showToast('🎵 Default ringtone saved!');
       });
     }
 
-    const expBtn = container.querySelector('#btn-backup-export');
-    if (expBtn) {
-      expBtn.addEventListener('click', () => exportAllData(ctx));
-    }
+    container.querySelector('#btn-tools-export-backup')?.addEventListener('click', () => exportBackupJson(ctx));
 
-    const impInput = container.querySelector('#inp-backup-import');
-    if (impInput) {
-      impInput.addEventListener('change', async () => {
-        const file = impInput.files && impInput.files[0];
-        if (!file) return;
-        try {
-          const text = await file.text();
-          const parsed = JSON.parse(text);
-          if (!parsed || !parsed.tables || typeof parsed.tables !== 'object') {
-            ctx.showToast('Invalid Jonathan backup file.');
-            return;
-          }
-          const t = parsed.tables;
-          const summary = [
-            `${(t.slots || []).length} slots`,
-            `${(t.diary_entries || []).length} diary`,
-            `${(t.timer_sessions || []).length} sessions`,
-            `${(t.media_library || []).length} media`,
-            `${(t.verses || []).length} verses`,
-            `${(t.stories || []).length} stories`
-          ].join(' • ');
-
-          backupState.pendingImport = { fileName: file.name, data: parsed, summary };
-          ctx.rerender();
-        } catch (_) {
-          ctx.showToast('Could not read backup JSON file.');
-        }
-      });
-    }
-
-    const mergeBtn = container.querySelector('#btn-backup-import-merge');
-    if (mergeBtn) mergeBtn.addEventListener('click', () => restoreBackupData('merge', ctx));
-
-    const replaceBtn = container.querySelector('#btn-backup-import-replace');
-    if (replaceBtn) replaceBtn.addEventListener('click', () => restoreBackupData('replace', ctx));
-
-    const cancelImpBtn = container.querySelector('#btn-backup-import-cancel');
-    if (cancelImpBtn) {
-      cancelImpBtn.addEventListener('click', () => {
-        backupState.pendingImport = null;
-        ctx.rerender();
-      });
-    }
-
-    const typeSel = container.querySelector('#preview-alarm-type');
-    const diffSel = container.querySelector('#preview-alarm-diff');
-    if (typeSel) typeSel.addEventListener('change', () => { backupState.previewChallenge = typeSel.value; });
-    if (diffSel) diffSel.addEventListener('change', () => { backupState.previewDifficulty = diffSel.value; });
-
-    const ringtoneSel = container.querySelector('#default-alarm-ringtone');
-    if (ringtoneSel) {
-      ringtoneSel.addEventListener('change', () => {
-        setDefaultRingtoneId(ringtoneSel.value);
-        ctx.showToast(ringtoneSel.value ? 'Default alarm ringtone saved!' : 'Using built-in warm chime.');
-      });
-    }
-
-    const ringtoneUp = container.querySelector('#inp-upload-alarm-ringtone');
-    if (ringtoneUp) {
-      ringtoneUp.addEventListener('change', async () => {
-        const file = ringtoneUp.files && ringtoneUp.files[0];
-        if (!file) return;
-        try {
-          let storedBlob = file;
-          if (file.size <= 50 * 1024 * 1024 && typeof file.arrayBuffer === 'function') {
-            const buf = await file.arrayBuffer();
-            storedBlob = new Blob([buf], { type: file.type || 'audio/mpeg' });
-          }
-          const title = (file.name || 'Alarm Ringtone').replace(/\.[^/.]+$/, '').trim() || 'Alarm Ringtone';
-          const record = {
-            id: ctx.db.generateId('media'),
-            title,
-            type: 'song',
-            notes: 'Alarm ringtone',
-            fileName: file.name,
-            mimeType: file.type || 'audio/mpeg',
-            size: file.size || storedBlob.size || 0,
-            filePath: '',
-            blob: storedBlob,
-            createdAt: new Date().toISOString()
-          };
-          await ctx.db.put(ctx.STORES.MEDIA_LIBRARY, record);
-          setDefaultRingtoneId(record.id);
-          await ctx.refreshData();
-          ctx.rerender();
-          ctx.showToast(`Alarm ringtone set: ${title}`);
-        } catch (_) {
-          ctx.showToast('Could not save ringtone audio file.');
-        }
-      });
-    }
-
-    const launchBtn = container.querySelector('#btn-preview-alarm-launch');
-    if (launchBtn) {
-      launchBtn.addEventListener('click', () => {
-        launchAlarmChallenge(
-          {
-            slotName: 'Alarm Preview Test',
-            challenge: backupState.previewChallenge,
-            difficulty: backupState.previewDifficulty,
-            ringtoneMediaId: getDefaultRingtoneId()
-          },
-          ctx
-        );
+    const impBtn = container.querySelector('#btn-tools-import-backup');
+    const impFile = container.querySelector('#inp-tools-import-file');
+    if (impBtn && impFile) {
+      impBtn.addEventListener('click', () => impFile.click());
+      impFile.addEventListener('change', () => {
+        const f = impFile.files?.[0];
+        if (f) importBackupFile(f, ctx);
+        impFile.value = '';
       });
     }
   }
 
-  /* ---------- Public Module Interface ---------- */
   window.JonathanModules.tools = {
     async load(ctx) {
       injectStyles();
       try {
-        const allMedia = ctx ? await ctx.db.getAll(ctx.STORES.MEDIA_LIBRARY) : [];
-        alarmState.songsCache = (allMedia || []).filter((m) => m.type === 'song');
+        const allMedia = ctx?.db ? await ctx.db.getAll(ctx.STORES.MEDIA_LIBRARY) : [];
+        cachedAudioTracks = (allMedia || [])
+          .filter((m) => m.type === 'audio' || String(m.mimeType || '').startsWith('audio/'))
+          .map((m) => ({ id: m.id, title: m.title || m.name || 'Audio Track' }));
       } catch (_) {
-        alarmState.songsCache = [];
+        cachedAudioTracks = [];
       }
     },
-    getAvailableRingtones() {
-      return [...(alarmState.songsCache || [])];
-    },
+    getAvailableRingtones,
     getDefaultRingtoneId,
-    renderSystemTools,
-    bindSystemTools,
     launchAlarmChallenge,
-    closeAlarmChallenge
+    renderSystemTools,
+    bindSystemTools
   };
 })();
