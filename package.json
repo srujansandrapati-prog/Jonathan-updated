@@ -1,10 +1,10 @@
 {
   "name": "jonathan-daily-companion",
-  "version": "3.1.0",
+  "version": "3.5.0",
   "description": "Jonathan — Offline Native Android Daily Companion",
   "private": true,
   "scripts": {
-    "prepare-web": "node -e \"const fs=require('fs'),path=require('path');fs.rmSync('www',{recursive:true,force:true});fs.mkdirSync('www',{recursive:true});const skip=new Set(['package.json','package-lock.json','capacitor.config.json','sw.js','jonathan-brain.test.mjs']);for(const f of fs.readdirSync('.')){if(skip.has(f)||f.startsWith('.')||f==='node_modules'||f==='android'||f==='www')continue;const st=fs.statSync(f);if(st.isFile()&&/\\.(html|js|json|png|jpg|jpeg|webp|svg|css|ico)$/i.test(f)){fs.copyFileSync(f,path.join('www',f));}else if(st.isDirectory()&&f==='data'){fs.cpSync('data',path.join('www','data'),{recursive:true});}}console.log('Prepared www/ with',fs.readdirSync('www').length,'items');\""
+    "prepare-web": "node -e \"const fs=require('fs'),path=require('path');fs.rmSync('www',{recursive:true,force:true});fs.mkdirSync('www',{recursive:true});const skip=new Set(['package.json','package-lock.json','capacitor.config.json','setup-native-alarm.js','sw.js','jonathan-brain.test.mjs']);for(const f of fs.readdirSync('.')){if(skip.has(f)||f.startsWith('.')||f==='node_modules'||f==='android'||f==='www')continue;const st=fs.statSync(f);if(st.isFile()&&/\\.(html|js|json|png|jpg|jpeg|webp|svg|css|ico)$/i.test(f)){fs.copyFileSync(f,path.join('www',f));}else if(st.isDirectory()&&f==='data'){fs.cpSync('data',path.join('www','data'),{recursive:true});}}console.log('Prepared www/ with',fs.readdirSync('www').length,'items');\""
   },
   "dependencies": {
     "@capacitor/android": "^8.0.0",
