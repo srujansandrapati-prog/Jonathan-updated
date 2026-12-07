@@ -1,13 +1,16 @@
 /* ============================================================
-   JONATHAN — v3.2 ANDROID APP EXTERNAL JSON DATABASE LOADER & LIVE SYNC
-   Loads & caches separate content databases from /data/ (local or website):
+   JONATHAN — v3.5 EXTERNAL JSON DATABASE LOADER & LIVE SYNC
+   Loads & caches separate content databases from /data/ (local or remote):
      1) data/version.json      -> { contentVersion, updatedAt }
      2) data/verses.json       -> English & Telugu Bible verses -> IndexedDB
      3) data/stories.json      -> English & Telugu Bible stories -> IndexedDB
      4) data/jokes.json        -> English & Telugu jokes -> localStorage
      5) data/prayers.json      -> Short prayers & study pep talks -> localStorage
      6) data/care-phrases.json -> Daily care check-in phrases -> localStorage
-   Works 100% offline using local cache + auto-updates when online.
+   v3.5 Fixes:
+   - Points DEFAULT_REMOTE_BASE to srujansandrapati-prog.github.io/Jonathan-updated/data/ (#61)
+   - Skips redundant 5-file fetches during silent startup when version.json is missing/offline (#61)
+   - Removed unused dead function isNativeApp() (#66)
    ============================================================ */
 (function () {
   window.JonathanModules = window.JonathanModules || {};
@@ -17,15 +20,7 @@
   const PRAYERS_KEY = 'jonathan_ext_prayers_v1';
   const CARE_KEY = 'jonathan_ext_care_v1';
 
-  const DEFAULT_REMOTE_BASE = 'https://srujansandrapati-prog.github.io/jonathan-app/data/';
-
-  function isNativeApp() {
-    return Boolean(
-      window.Capacitor &&
-      typeof window.Capacitor.isNativePlatform === 'function' &&
-      window.Capacitor.isNativePlatform()
-    );
-  }
+  const DEFAULT_REMOTE_BASE = 'https://srujansandrapati-prog.github.io/Jonathan-updated/data/';
 
   function hasTelugu(str) {
     return /[\u0C00-\u0C7F]/.test(String(str || ''));
@@ -370,12 +365,12 @@
 
     try {
       const primaryBase = getActiveBaseUrl();
-      // On Native APK, fall back to bundled ./data/ if offline/unreachable
-      const candidateBases = primaryBase !== './data/'
-        ? [primaryBase, './data/']
-        : ['./data/'];
+      const online = typeof navigator === 'undefined' || navigator.onLine !== false;
+      const candidateBases = [];
+      if (online || primaryBase === './data/') candidateBases.push(primaryBase);
+      if (primaryBase !== './data/') candidateBases.push('./data/');
 
-      let chosenBase = primaryBase;
+      let chosenBase = null;
       let verObj = null;
 
       for (const base of candidateBases) {
@@ -386,19 +381,27 @@
         }
       }
 
+      // On silent background startup, skip fetching 5 missing files when no version.json exists
+      if (!verObj && !force) {
+        isSyncing = false;
+        return { updated: false, reason: 'no_manifest' };
+      }
+
       const remoteVer = Number(verObj?.contentVersion || verObj?.version || 0);
       if (!force && verObj && remoteVer > 0 && remoteVer <= meta.contentVersion) {
         isSyncing = false;
         return { updated: false, reason: 'up_to_date' };
       }
 
+      const activeBase = chosenBase || primaryBase;
+
       // Fetch all 5 database files concurrently
       const [rawVerses, rawStories, rawJokes, rawPrayers, rawCare] = await Promise.all([
-        fetchJsonSafe(chosenBase, 'verses.json', true),
-        fetchJsonSafe(chosenBase, 'stories.json', true),
-        fetchJsonSafe(chosenBase, 'jokes.json', true),
-        fetchJsonSafe(chosenBase, 'prayers.json', true),
-        fetchJsonSafe(chosenBase, 'care-phrases.json', true)
+        fetchJsonSafe(activeBase, 'verses.json', true),
+        fetchJsonSafe(activeBase, 'stories.json', true),
+        fetchJsonSafe(activeBase, 'jokes.json', true),
+        fetchJsonSafe(activeBase, 'prayers.json', true),
+        fetchJsonSafe(activeBase, 'care-phrases.json', true)
       ]);
 
       const foundFiles = [rawVerses, rawStories, rawJokes, rawPrayers, rawCare].filter(Boolean).length;
@@ -620,7 +623,7 @@
       cachedPrayers = readJsonLS(PRAYERS_KEY, null);
       cachedCare = readJsonLS(CARE_KEY, null);
 
-      // Run one quiet background check on startup (non-blocking, works offline)
+      // Run one quiet background check on startup (only fetches full files if version.json exists)
       if (!initialAutoSyncRan) {
         initialAutoSyncRan = true;
         setTimeout(() => {
