@@ -1,16 +1,21 @@
 /* ============================================================
-   JONATHAN — v3.4 ALARM CHALLENGE, FULL-SCREEN SLOT REMINDER & BACKUP TOOLS
-   - Full-Screen Wake-Up Alarm Screen (Math, Bible Verse, Shake)
-   - Stops native Android JonathanAlarmService immediately on solve/snooze
-   - Snooze (5 min / 10 min) + Safe Double-Tap Emergency Stop (✕)
-   - Speaks Warm Morning Greeting + Verse of the Day after solving
-   - Full Offline JSON Export & Restore (all 7 stores + localStorage)
-   - Default Alarm Ringtone picker from Media Library
+   JONATHAN — v3.5 ALARM CHALLENGE, FULL-SCREEN SLOT REMINDER & BACKUP TOOLS
+   v3.5 Fixes:
+   - Live ticking clock on full-screen alarm & slot reminder overlays (#40)
+   - Clean audio, interval & devicemotion listener teardown before opening/closing overlays (#39)
+   - Strong whole-phrase similarity validation on Bible Verse wake-up challenge (#41)
+   - Syncs slot check-offs through routine.js so in-memory cache never overwrites (#24)
+   - Includes type === 'song' audio files in ringtone pickers + native ringtone re-sync (#25)
+   - Complete Backup Export & Restore: all localStorage keys, validated IDB stores,
+     media_library & jonathan_vault_files_db binary blobs, plus JonathanLang.reload() (#60)
    ============================================================ */
 (function () {
   window.JonathanModules = window.JonathanModules || {};
 
   const DEFAULT_RINGTONE_KEY = 'jonathan_alarm_ringtone_v1';
+  const VAULT_FILES_DB = 'jonathan_vault_files_db';
+  const VAULT_FILES_STORE = 'files';
+
   const BACKUP_LS_KEYS = [
     'jonathan_lang_v1',
     'jonathan_profile_v1',
@@ -19,16 +24,24 @@
     'jonathan_notif_prefs_v1',
     'jonathan_alarm_ringtone_v1',
     'jonathan_content_sync_meta_v1',
+    'jonathan_ext_jokes_v1',
+    'jonathan_ext_prayers_v1',
+    'jonathan_ext_care_v1',
+    'jonathan_care_queue_v1',
+    'jonathan_care_day_cache_v1',
     'jonathan_daily_checkin_v1',
     'jonathan_slot_checks_v1',
     'jonathan_prayers_v1',
     'jonathan_nav_state_v1',
-    'jonathan_word_subtab_v1',
+    'jonathan_diary_prefs_v2',
+    'jonathan_diary_bookmarks_v2',
     'jonathan_word_ui_v1',
     'jonathan_continuous_voice_v1',
+    'jonathan_companion_subtab_v1',
     'jonathan_memories_v1',
     'jonathan_goals_v1',
-    'jonathan_vault_v1'
+    'jonathan_vault_v1',
+    'jonathan_focus_countdown_v1'
   ];
 
   const TOOLS_STYLES = `
@@ -151,7 +164,6 @@
       margin: 12px 0;
     }
 
-
     .slot-reminder-overlay {
       background: linear-gradient(160deg, #172554 0%, #1e40af 55%, #2563eb 100%);
     }
@@ -190,9 +202,41 @@
   let customAudioUrl = null;
   let activeMotionHandler = null;
   let activeOverlayEl = null;
+  let activeClockInterval = null;
 
   function randInt(min, max) {
     return Math.floor(Math.random() * (max - min + 1)) + min;
+  }
+
+  function levenshtein(a, b) {
+    if (a === b) return 0;
+    const m = a.length;
+    const n = b.length;
+    if (!m) return n;
+    if (!n) return m;
+    let prev = Array.from({ length: n + 1 }, (_, j) => j);
+    for (let i = 1; i <= m; i++) {
+      const cur = [i];
+      for (let j = 1; j <= n; j++) {
+        cur[j] = Math.min(
+          prev[j] + 1,
+          cur[j - 1] + 1,
+          prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)
+        );
+      }
+      prev = cur;
+    }
+    return prev[n];
+  }
+
+  function isVerseMatch(typed, target) {
+    if (!typed || !target) return false;
+    if (typed === target) return true;
+    const maxLen = Math.max(typed.length, target.length);
+    if (maxLen === 0) return false;
+    const dist = levenshtein(typed, target);
+    const similarity = 1 - dist / maxLen;
+    return similarity >= 0.85;
   }
 
   function buildMathProblems(difficulty) {
@@ -231,6 +275,25 @@
       }
     }
     return list;
+  }
+
+  function clearOverlayClock() {
+    if (activeClockInterval) {
+      clearInterval(activeClockInterval);
+      activeClockInterval = null;
+    }
+  }
+
+  function startOverlayClock(overlay) {
+    clearOverlayClock();
+    activeClockInterval = setInterval(() => {
+      if (!overlay || !document.body.contains(overlay)) {
+        clearOverlayClock();
+        return;
+      }
+      const el = overlay.querySelector('[data-alarm-live-clock]');
+      if (el) el.textContent = getNowClockStr();
+    }, 1000);
   }
 
   async function stopAllAlarmAudio() {
@@ -326,6 +389,8 @@
      ============================================================ */
   async function launchAlarmChallenge(config, ctx) {
     injectStyles();
+    clearOverlayClock();
+    await stopAllAlarmAudio();
     if (activeOverlayEl) {
       activeOverlayEl.remove();
       activeOverlayEl = null;
@@ -355,14 +420,17 @@
     overlay.className = 'alarm-overlay';
     document.body.appendChild(overlay);
     activeOverlayEl = overlay;
+    startOverlayClock(overlay);
 
     const closeOverlay = async () => {
+      clearOverlayClock();
       await stopAllAlarmAudio();
       if (overlay.parentNode) overlay.remove();
       if (activeOverlayEl === overlay) activeOverlayEl = null;
     };
 
     const showSuccessScreen = async () => {
+      clearOverlayClock();
       await stopAllAlarmAudio();
       const name = window.JonathanModules?.voice?.getDisplayName?.() || 'friend';
       const isTe = window.JonathanLang?.isTeluguContent?.() || false;
@@ -448,7 +516,7 @@
           </button>
         </div>
 
-        <div class="alarm-clock-big">${esc(getNowClockStr())}</div>
+        <div class="alarm-clock-big" data-alarm-live-clock>${esc(getNowClockStr())}</div>
         <div class="alarm-label-big">${esc(label)}</div>
 
         <div class="alarm-card-glass">${bodyHtml}</div>
@@ -514,10 +582,10 @@
             .replace(/[^\p{L}\p{M}\p{N}\s]/gu, '')
             .replace(/\s+/g, ' ')
             .trim();
-          if (typed === targetWords || (typed.length >= Math.floor(targetWords.length * 0.8) && targetWords.includes(typed.slice(0, 10)))) {
+          if (isVerseMatch(typed, targetWords)) {
             showSuccessScreen();
           } else {
-            renderChallenge('Almost there — match the verse text above.');
+            renderChallenge('Almost there — type the full verse text shown above.');
           }
         });
       } else {
@@ -547,12 +615,13 @@
     renderChallenge();
   }
 
-
   /* ============================================================
-     1B. FULL-SCREEN ROUTINE SLOT REMINDER OVERLAY (v3.4)
+     1B. FULL-SCREEN ROUTINE SLOT REMINDER OVERLAY (v3.5)
      ============================================================ */
   async function launchSlotReminderOverlay(config, ctx) {
     injectStyles();
+    clearOverlayClock();
+    await stopAllAlarmAudio();
     if (activeOverlayEl) {
       activeOverlayEl.remove();
       activeOverlayEl = null;
@@ -578,6 +647,7 @@
     activeOverlayEl = overlay;
 
     const closeOverlay = async () => {
+      clearOverlayClock();
       await stopAllAlarmAudio();
       if (overlay.parentNode) overlay.remove();
       if (activeOverlayEl === overlay) activeOverlayEl = null;
@@ -625,7 +695,7 @@
       await closeOverlay();
       if (matchedSlot) {
         if (matchedSlot.flags?.timer && window.JonathanModules?.timer?.startForSlot) {
-          try { await window.JonathanModules.timer.startForSlot(matchedSlot, ctx); } catch (_) {}
+          try { window.JonathanModules.timer.startForSlot(matchedSlot, ctx); } catch (_) {}
         }
         if (window.JonathanModules?.media?.openFocusMode) {
           window.JonathanModules.media.openFocusMode(matchedSlot.id, ctx);
@@ -641,19 +711,24 @@
     overlay.querySelector('#btn-slotrem-done')?.addEventListener('click', async () => {
       await closeOverlay();
       if (slotId && !isTest) {
-        try {
-          const p2 = (n) => String(n).padStart(2, '0');
-          const d = new Date();
-          const todayStr = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
-          const raw = localStorage.getItem('jonathan_slot_checks_v1');
-          const map = raw ? JSON.parse(raw) : {};
-          const list = Array.isArray(map[todayStr]) ? map[todayStr] : [];
-          if (!list.includes(slotId)) {
-            list.push(slotId);
-            map[todayStr] = list;
-            localStorage.setItem('jonathan_slot_checks_v1', JSON.stringify(map));
-          }
-        } catch (_) {}
+        if (window.JonathanModules?.routine?.markSlotDoneToday) {
+          window.JonathanModules.routine.markSlotDoneToday(slotId);
+        } else {
+          try {
+            const p2 = (n) => String(n).padStart(2, '0');
+            const d = new Date();
+            const todayStr = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+            const raw = localStorage.getItem('jonathan_slot_checks_v1');
+            const map = raw ? JSON.parse(raw) : {};
+            const list = Array.isArray(map[todayStr]) ? map[todayStr] : [];
+            if (!list.includes(slotId)) {
+              list.push(slotId);
+              map[todayStr] = list;
+              localStorage.setItem('jonathan_slot_checks_v1', JSON.stringify(map));
+            }
+          } catch (_) {}
+          if (ctx?.refreshData) await ctx.refreshData();
+        }
       }
       if (ctx?.rerender) ctx.rerender();
       if (ctx?.showToast) ctx.showToast(`✓ Marked "${label}" done!`);
@@ -675,7 +750,7 @@
   }
 
   /* ============================================================
-     2. RINGTONES & FULL OFFLINE BACKUP / RESTORE
+     2. RINGTONES & FULL OFFLINE BACKUP / RESTORE (WITH BINARY BLOBS)
      ============================================================ */
   function getDefaultRingtoneId() {
     try { return localStorage.getItem(DEFAULT_RINGTONE_KEY) || ''; } catch (_) { return ''; }
@@ -689,8 +764,120 @@
     return cachedAudioTracks;
   }
 
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(reader.error || new Error('Blob read failed'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function dataUrlToBlob(dataUrl, fallbackType = 'application/octet-stream') {
+    const str = String(dataUrl || '');
+    const commaIdx = str.indexOf(',');
+    if (commaIdx === -1) return new Blob([], { type: fallbackType });
+    const header = str.slice(0, commaIdx);
+    const b64 = str.slice(commaIdx + 1);
+    const mimeMatch = header.match(/data:([^;]+);base64/i);
+    const mime = mimeMatch ? mimeMatch[1] : fallbackType;
+    const bin = atob(b64);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return new Blob([arr], { type: mime });
+  }
+
+  async function readAllVaultFilesForBackup() {
+    return await new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(VAULT_FILES_DB, 1);
+        req.onupgradeneeded = (ev) => {
+          const idb = ev.target.result;
+          if (!idb.objectStoreNames.contains(VAULT_FILES_STORE)) {
+            idb.createObjectStore(VAULT_FILES_STORE, { keyPath: 'id' });
+          }
+        };
+        req.onsuccess = async () => {
+          try {
+            const idb = req.result;
+            const tx = idb.transaction(VAULT_FILES_STORE, 'readonly');
+            const store = tx.objectStore(VAULT_FILES_STORE);
+            const allReq = store.getAll();
+            allReq.onsuccess = async () => {
+              const rows = Array.isArray(allReq.result) ? allReq.result : [];
+              const out = [];
+              for (const r of rows) {
+                if (!r || !r.id || !r.blob) continue;
+                if ((r.size || r.blob.size || 0) > 20 * 1024 * 1024) continue;
+                try {
+                  const dataUrl = await blobToDataUrl(r.blob);
+                  out.push({
+                    id: r.id,
+                    name: r.name || 'Attachment',
+                    mimeType: r.mimeType || r.blob.type || 'application/octet-stream',
+                    size: r.size || r.blob.size || 0,
+                    createdAt: r.createdAt || new Date().toISOString(),
+                    dataUrl
+                  });
+                } catch (_) {}
+              }
+              resolve(out);
+            };
+            allReq.onerror = () => resolve([]);
+          } catch (_) {
+            resolve([]);
+          }
+        };
+        req.onerror = () => resolve([]);
+      } catch (_) {
+        resolve([]);
+      }
+    });
+  }
+
+  async function restoreVaultFilesFromBackup(vaultFiles) {
+    if (!Array.isArray(vaultFiles) || vaultFiles.length === 0) return;
+    await new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(VAULT_FILES_DB, 1);
+        req.onupgradeneeded = (ev) => {
+          const idb = ev.target.result;
+          if (!idb.objectStoreNames.contains(VAULT_FILES_STORE)) {
+            idb.createObjectStore(VAULT_FILES_STORE, { keyPath: 'id' });
+          }
+        };
+        req.onsuccess = () => {
+          try {
+            const idb = req.result;
+            const tx = idb.transaction(VAULT_FILES_STORE, 'readwrite');
+            const store = tx.objectStore(VAULT_FILES_STORE);
+            for (const vf of vaultFiles) {
+              if (!vf || !vf.id || !vf.dataUrl) continue;
+              const blob = dataUrlToBlob(vf.dataUrl, vf.mimeType || 'application/octet-stream');
+              store.put({
+                id: vf.id,
+                name: vf.name || 'Attachment',
+                mimeType: vf.mimeType || blob.type,
+                size: vf.size || blob.size,
+                blob,
+                createdAt: vf.createdAt || new Date().toISOString()
+              });
+            }
+            tx.oncomplete = tx.onerror = () => resolve();
+          } catch (_) {
+            resolve();
+          }
+        };
+        req.onerror = () => resolve();
+      } catch (_) {
+        resolve();
+      }
+    });
+  }
+
   async function exportBackupJson(ctx) {
     try {
+      ctx.showToast('⏳ Preparing full backup...');
       const storesData = {};
       const textStores = [
         ctx.STORES.SLOTS,
@@ -703,6 +890,28 @@
       for (const sName of textStores) {
         storesData[sName] = await ctx.db.getAll(sName);
       }
+
+      // Export media_library items (including audio/image blobs up to 15 MB each)
+      const mediaRows = await ctx.db.getAll(ctx.STORES.MEDIA_LIBRARY);
+      const serializedMedia = [];
+      let skippedLargeMedia = 0;
+      for (const m of mediaRows || []) {
+        if (!m || !m.id) continue;
+        if (m.blob && (m.size || m.blob.size || 0) <= 15 * 1024 * 1024) {
+          try {
+            const dataUrl = await blobToDataUrl(m.blob);
+            const { blob, ...rest } = m;
+            serializedMedia.push({ ...rest, __blobDataUrl: dataUrl });
+            continue;
+          } catch (_) {}
+        }
+        if (m.blob) skippedLargeMedia += 1;
+      }
+      storesData[ctx.STORES.MEDIA_LIBRARY] = serializedMedia;
+
+      // Export Knowledge Vault binary attachments
+      const vaultFiles = await readAllVaultFilesForBackup();
+
       const lsData = {};
       BACKUP_LS_KEYS.forEach((k) => {
         const v = localStorage.getItem(k);
@@ -711,9 +920,10 @@
 
       const payload = {
         app: 'Jonathan',
-        backupVersion: 2,
+        backupVersion: 3,
         exportedAt: new Date().toISOString(),
         stores: storesData,
+        vaultFiles,
         localStorage: lsData
       };
 
@@ -726,7 +936,11 @@
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1500);
-      ctx.showToast('💾 Backup JSON exported!');
+      ctx.showToast(
+        skippedLargeMedia > 0
+          ? `💾 Backup exported (${skippedLargeMedia} large video${skippedLargeMedia > 1 ? 's' : ''} >15MB skipped).`
+          : '💾 Full backup JSON exported!'
+      );
     } catch (err) {
       ctx.showToast('Export failed: ' + String(err?.message || err));
     }
@@ -736,24 +950,45 @@
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
-      if (!parsed || typeof parsed !== 'object' || !parsed.stores) {
+      if (!parsed || typeof parsed !== 'object' || !parsed.stores || typeof parsed.stores !== 'object') {
         ctx.showToast('Invalid Jonathan backup file.');
         return;
       }
+
+      const validStores = new Set(Object.values(ctx.STORES));
       for (const [sName, rows] of Object.entries(parsed.stores)) {
-        if (!Array.isArray(rows)) continue;
+        if (!validStores.has(sName) || !Array.isArray(rows)) continue;
         for (const row of rows) {
-          if (row && row.id) await ctx.db.put(sName, row);
+          if (!row || !row.id) continue;
+          if (sName === ctx.STORES.MEDIA_LIBRARY && row.__blobDataUrl) {
+            const { __blobDataUrl, ...rest } = row;
+            const blob = dataUrlToBlob(__blobDataUrl, rest.mimeType || 'application/octet-stream');
+            await ctx.db.put(sName, { ...rest, blob, size: rest.size || blob.size });
+          } else {
+            await ctx.db.put(sName, row);
+          }
         }
       }
+
+      if (Array.isArray(parsed.vaultFiles)) {
+        await restoreVaultFilesFromBackup(parsed.vaultFiles);
+      }
+
       if (parsed.localStorage && typeof parsed.localStorage === 'object') {
         for (const [k, v] of Object.entries(parsed.localStorage)) {
           if (typeof v === 'string') localStorage.setItem(k, v);
         }
       }
+
+      if (window.JonathanLang?.reload) {
+        window.JonathanLang.reload();
+      }
       await ctx.refreshData();
+      if (window.JonathanModules?.alarms?.syncNativeSchedules) {
+        await window.JonathanModules.alarms.syncNativeSchedules(ctx, { force: true });
+      }
       ctx.rerender();
-      ctx.showToast('✅ Backup restored successfully!');
+      ctx.showToast('✅ Full backup restored successfully!');
     } catch (err) {
       ctx.showToast('Restore failed: ' + String(err?.message || err));
     }
@@ -762,17 +997,18 @@
   function renderSystemTools(ctx) {
     const esc = ctx.escapeHtml;
     const defRing = getDefaultRingtoneId();
+    const title = window.JonathanLang?.t ? window.JonathanLang.t('backup_title', '💾 Backup Export & Import') : '💾 Backup Export & Import';
 
     return `
       <section class="card">
         <div class="card-header">
-          <h2 class="card-title">🎵 Default Alarm Ringtone &amp; Backup</h2>
+          <h2 class="card-title">🎵 Default Alarm Ringtone &amp; ${esc(title.replace(/^💾\s*/, ''))}</h2>
         </div>
 
         <div class="form-group">
-          <label class="form-label" for="sel-default-alarm-ringtone">Default In-App Ringtone</label>
+          <label class="form-label" for="sel-default-alarm-ringtone">Default Alarm Ringtone</label>
           <select id="sel-default-alarm-ringtone" class="form-select">
-            <option value="" ${!defRing ? 'selected' : ''}>🔔 Built-in Warm Chime (Native Android uses phone alarm tone)</option>
+            <option value="" ${!defRing ? 'selected' : ''}>🔔 Built-in Warm Chime / System Alarm Tone</option>
             ${cachedAudioTracks
               .map((t) => `<option value="${esc(t.id)}" ${defRing === t.id ? 'selected' : ''}>🎵 ${esc(t.title)}</option>`)
               .join('')}
@@ -791,8 +1027,11 @@
   function bindSystemTools(container, ctx) {
     const ringSel = container.querySelector('#sel-default-alarm-ringtone');
     if (ringSel) {
-      ringSel.addEventListener('change', () => {
+      ringSel.addEventListener('change', async () => {
         setDefaultRingtoneId(ringSel.value);
+        if (window.JonathanModules?.alarms?.syncNativeSchedules) {
+          await window.JonathanModules.alarms.syncNativeSchedules(ctx, { force: true });
+        }
         ctx.showToast('🎵 Default ringtone saved!');
       });
     }
@@ -811,20 +1050,28 @@
     }
   }
 
+  function isAudioMediaItem(m) {
+    if (!m) return false;
+    if (m.type === 'song' || m.type === 'audio') return true;
+    if (String(m.mimeType || '').toLowerCase().startsWith('audio/')) return true;
+    return /\.(mp3|wav|ogg|m4a|aac|flac|opus|amr|3ga|wma)$/i.test(String(m.fileName || m.title || ''));
+  }
+
   window.JonathanModules.tools = {
     async load(ctx) {
       injectStyles();
       try {
         const allMedia = ctx?.db ? await ctx.db.getAll(ctx.STORES.MEDIA_LIBRARY) : [];
         cachedAudioTracks = (allMedia || [])
-          .filter((m) => m.type === 'audio' || String(m.mimeType || '').startsWith('audio/'))
-          .map((m) => ({ id: m.id, title: m.title || m.name || 'Audio Track' }));
+          .filter(isAudioMediaItem)
+          .map((m) => ({ id: m.id, title: m.title || m.fileName || m.name || 'Audio Track' }));
       } catch (_) {
         cachedAudioTracks = [];
       }
     },
     getAvailableRingtones,
     getDefaultRingtoneId,
+    exportBackupJson,
     launchAlarmChallenge,
     launchSlotReminderOverlay,
     renderSystemTools,
