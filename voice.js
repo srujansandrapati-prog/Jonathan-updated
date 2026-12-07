@@ -1,16 +1,20 @@
 /* ============================================================
-   JONATHAN — v3.1 NATIVE ANDROID VOICE & PROFILE MODULE
+   JONATHAN — v3.5 NATIVE ANDROID VOICE, LANGUAGE & PROFILE MODULE
    - Native Android Text-to-Speech (@capacitor-community/text-to-speech)
      for offline English (en-IN) & Telugu (te-IN) speech output
+   - Full Promise + onEnd/onError lifecycle support for both Native & Web TTS
    - Native Android Microphone (@capacitor-community/speech-recognition)
-     for speaking directly to Jonathan in English or Telugu
-   - User Profile & Voice Settings card in More -> System & Backup
+     with guarded Web SpeechRecognition fallback (never hangs on end)
+   - User Profile, Content/Voice Language & UI Menu Language controls
    ============================================================ */
 (function () {
   window.JonathanModules = window.JonathanModules || {};
 
   const PROFILE_KEY = 'jonathan_profile_v1';
   const VOICE_PREF_KEY = 'jonathan_voice_reply_enabled_v1';
+
+  let speakToken = 0;
+  let activeWebResolve = null;
 
   function hasTelugu(str) {
     return /[\u0C00-\u0C7F]/.test(String(str || ''));
@@ -20,10 +24,11 @@
     try {
       const raw = localStorage.getItem(PROFILE_KEY);
       const parsed = raw ? JSON.parse(raw) : {};
+      const langFallback = window.JonathanLang?.isTeluguContent?.() ? 'te-IN' : 'en-IN';
       return {
         name: typeof parsed.name === 'string' ? parsed.name.trim() : '',
         voiceRate: Number(parsed.voiceRate) || 0.96,
-        voiceLang: parsed.voiceLang === 'te-IN' ? 'te-IN' : 'en-IN'
+        voiceLang: parsed.voiceLang === 'te-IN' ? 'te-IN' : (parsed.voiceLang === 'en-IN' ? 'en-IN' : langFallback)
       };
     } catch (_) {
       return { name: '', voiceRate: 0.96, voiceLang: 'en-IN' };
@@ -51,9 +56,15 @@
   }
 
   /* ============================================================
-     1. NATIVE ANDROID TEXT-TO-SPEECH (WITH WEB FALLBACK)
+     1. NATIVE ANDROID TEXT-TO-SPEECH (WITH PROMISE-SAFE WEB FALLBACK)
      ============================================================ */
   async function stopSpeaking() {
+    speakToken += 1;
+    if (typeof activeWebResolve === 'function') {
+      const done = activeWebResolve;
+      activeWebResolve = null;
+      done(false);
+    }
     const tts = getNativeTTS();
     if (tts && typeof tts.stop === 'function') {
       try { await tts.stop(); } catch (_) {}
@@ -67,16 +78,35 @@
 
   async function speakWarm(text, opts = {}) {
     const clean = cleanTextForSpeech(text);
-    if (!clean) return false;
+    if (!clean) {
+      if (typeof opts.onEnd === 'function') opts.onEnd();
+      return false;
+    }
+
+    await stopSpeaking();
+    const myToken = ++speakToken;
 
     const prof = readProfile();
     const lang = opts.lang || (hasTelugu(clean) ? 'te-IN' : (prof.voiceLang || 'en-IN'));
     const rate = Number(opts.rate) || prof.voiceRate || 0.96;
 
+    const finishOk = () => {
+      if (myToken === speakToken && typeof opts.onEnd === 'function') {
+        try { opts.onEnd(); } catch (_) {}
+      }
+      return true;
+    };
+
+    const finishErr = () => {
+      if (myToken === speakToken && typeof opts.onError === 'function') {
+        try { opts.onError(); } catch (_) {}
+      }
+      return false;
+    };
+
     const tts = getNativeTTS();
     if (tts && typeof tts.speak === 'function') {
       try {
-        try { await tts.stop(); } catch (_) {}
         await tts.speak({
           text: clean,
           lang,
@@ -85,33 +115,54 @@
           volume: 1.0,
           category: 'ambient'
         });
-        return true;
-      } catch (err) {
+        return finishOk();
+      } catch (_) {
+        if (myToken !== speakToken) return false;
         // If te-IN voice pack isn't installed on device, retry with phonetic fallback in en-IN
         if (lang.startsWith('te') && window.JonathanChat?.teluguToPhonetic) {
           try {
             const phonetic = window.JonathanChat.teluguToPhonetic(clean);
             if (phonetic) {
               await tts.speak({ text: phonetic, lang: 'en-IN', rate, pitch: 1.0, volume: 1.0 });
-              return true;
+              return finishOk();
             }
           } catch (_) {}
         }
+        return finishErr();
       }
     }
 
-    // Fallback to Web SpeechSynthesis if running outside Capacitor
+    // Fallback to Web SpeechSynthesis (properly awaits onend/onerror)
     try {
       if (typeof window !== 'undefined' && window.speechSynthesis) {
-        window.speechSynthesis.cancel();
-        const u = new SpeechSynthesisUtterance(clean);
-        u.lang = lang;
-        u.rate = rate;
-        window.speechSynthesis.speak(u);
-        return true;
+        const ok = await new Promise((resolve) => {
+          let settled = false;
+          const settle = (val) => {
+            if (settled) return;
+            settled = true;
+            if (activeWebResolve === settle) activeWebResolve = null;
+            resolve(val);
+          };
+          activeWebResolve = settle;
+
+          const u = new SpeechSynthesisUtterance(clean);
+          u.lang = lang;
+          u.rate = rate;
+          u.onend = () => settle(true);
+          u.onerror = () => settle(false);
+
+          try {
+            window.speechSynthesis.cancel();
+            window.speechSynthesis.speak(u);
+          } catch (_) {
+            settle(false);
+          }
+        });
+        return ok ? finishOk() : finishErr();
       }
     } catch (_) {}
-    return false;
+
+    return finishErr();
   }
 
   /* ============================================================
@@ -160,10 +211,16 @@
       }
     }
 
-    // Fallback for desktop browser testing
+    // Fallback for desktop browser testing (always settles via onresult/onerror/onend)
     const WebSR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (WebSR) {
       return await new Promise((resolve) => {
+        let settled = false;
+        const done = (payload) => {
+          if (settled) return;
+          settled = true;
+          resolve(payload);
+        };
         try {
           const rec = new WebSR();
           rec.lang = lang;
@@ -171,25 +228,28 @@
           rec.maxAlternatives = 1;
           rec.onresult = (ev) => {
             const transcript = ev.results?.[0]?.[0]?.transcript || '';
-            resolve(transcript ? { ok: true, text: transcript.trim() } : { ok: false, error: 'No speech detected.' });
+            done(transcript ? { ok: true, text: transcript.trim() } : { ok: false, error: 'No speech detected.' });
           };
-          rec.onerror = (ev) => resolve({ ok: false, error: ev.error || 'Mic error' });
+          rec.onerror = (ev) => done({ ok: false, error: ev.error || 'Mic error' });
+          rec.onend = () => done({ ok: false, error: 'No speech detected.' });
           rec.start();
         } catch (err) {
-          resolve({ ok: false, error: String(err?.message || 'Mic unavailable') });
+          done({ ok: false, error: String(err?.message || 'Mic unavailable') });
         }
       });
     }
 
-    return { ok: false, error: 'Native Speech Recognition plugin not found. Rebuild the Android APK with v3.1.' };
+    return { ok: false, error: 'Native Speech Recognition plugin not found. Rebuild the Android APK.' };
   }
 
   /* ============================================================
-     3. PROFILE & VOICE SETTINGS CARD (IN MORE -> SYSTEM)
+     3. PROFILE, LANGUAGE & VOICE SETTINGS CARD (IN MORE -> SYSTEM)
      ============================================================ */
   function renderProfileCard(ctx) {
     const esc = ctx.escapeHtml;
     const prof = readProfile();
+    const contentLang = window.JonathanLang?.getContentLang?.() || (prof.voiceLang === 'te-IN' ? 'te' : 'en');
+    const uiLang = window.JonathanLang?.getUiLang?.() || 'en';
     const voiceEnabled = localStorage.getItem(VOICE_PREF_KEY) !== '0';
     const hasNativeTTS = Boolean(getNativeTTS());
     const hasNativeMic = Boolean(getNativeSpeechRec());
@@ -197,7 +257,7 @@
     return `
       <section class="card">
         <div class="card-header">
-          <h2 class="card-title">🎙️ Profile &amp; Native Voice</h2>
+          <h2 class="card-title">🎙️ Profile, Language &amp; Voice</h2>
           <span class="badge-ok">${hasNativeTTS && hasNativeMic ? 'Native Voice Ready' : 'Voice Ready'}</span>
         </div>
 
@@ -208,20 +268,28 @@
 
         <div class="time-grid form-group" style="margin-bottom:10px;">
           <div>
-            <label class="form-label" for="sel-voice-lang">Voice &amp; Mic Language</label>
+            <label class="form-label" for="sel-voice-lang">Voice, Verses &amp; Care Language</label>
             <select id="sel-voice-lang" class="form-select">
-              <option value="en-IN" ${prof.voiceLang !== 'te-IN' ? 'selected' : ''}>English (India)</option>
-              <option value="te-IN" ${prof.voiceLang === 'te-IN' ? 'selected' : ''}>తెలుగు (Telugu)</option>
+              <option value="en-IN" ${contentLang !== 'te' ? 'selected' : ''}>English (India)</option>
+              <option value="te-IN" ${contentLang === 'te' ? 'selected' : ''}>తెలుగు (Telugu)</option>
             </select>
           </div>
           <div>
-            <label class="form-label" for="sel-voice-rate">Speaking Speed</label>
-            <select id="sel-voice-rate" class="form-select">
-              <option value="0.85" ${prof.voiceRate <= 0.88 ? 'selected' : ''}>Gentle (0.85×)</option>
-              <option value="0.96" ${prof.voiceRate > 0.88 && prof.voiceRate < 1.05 ? 'selected' : ''}>Natural (0.96×)</option>
-              <option value="1.1" ${prof.voiceRate >= 1.05 ? 'selected' : ''}>Brisk (1.1×)</option>
+            <label class="form-label" for="sel-ui-lang">App Menus &amp; Buttons</label>
+            <select id="sel-ui-lang" class="form-select">
+              <option value="en" ${uiLang !== 'te' ? 'selected' : ''}>English</option>
+              <option value="te" ${uiLang === 'te' ? 'selected' : ''}>తెలుగు (Telugu)</option>
             </select>
           </div>
+        </div>
+
+        <div class="form-group" style="margin-bottom:10px;">
+          <label class="form-label" for="sel-voice-rate">Speaking Speed</label>
+          <select id="sel-voice-rate" class="form-select">
+            <option value="0.85" ${prof.voiceRate <= 0.88 ? 'selected' : ''}>Gentle (0.85×)</option>
+            <option value="0.96" ${prof.voiceRate > 0.88 && prof.voiceRate < 1.05 ? 'selected' : ''}>Natural (0.96×)</option>
+            <option value="1.1" ${prof.voiceRate >= 1.05 ? 'selected' : ''}>Brisk (1.1×)</option>
+          </select>
         </div>
 
         <label class="toggle-item" style="margin-bottom:12px;">
@@ -233,7 +301,7 @@
         </label>
 
         <div class="btn-row" style="margin-top:0;">
-          <button type="button" id="btn-save-profile-v31" class="btn btn-primary" style="flex:1;">💾 Save Voice Settings</button>
+          <button type="button" id="btn-save-profile-v31" class="btn btn-primary" style="flex:1;">💾 Save Settings</button>
           <button type="button" id="btn-test-native-tts" class="btn btn-soft">🔊 Test Voice</button>
         </div>
       </section>
@@ -243,6 +311,7 @@
   function bindProfileCard(container, ctx) {
     const nameInp = container.querySelector('#inp-user-name');
     const langSel = container.querySelector('#sel-voice-lang');
+    const uiLangSel = container.querySelector('#sel-ui-lang');
     const rateSel = container.querySelector('#sel-voice-rate');
     const replyChk = container.querySelector('#chk-voice-reply-on');
     const saveBtn = container.querySelector('#btn-save-profile-v31');
@@ -250,15 +319,24 @@
 
     if (saveBtn) {
       saveBtn.addEventListener('click', () => {
+        const voiceLang = langSel?.value === 'te-IN' ? 'te-IN' : 'en-IN';
+        const contentLang = voiceLang === 'te-IN' ? 'te' : 'en';
+        const uiLang = uiLangSel?.value === 'te' ? 'te' : 'en';
         const next = {
           name: (nameInp?.value || '').trim(),
-          voiceLang: langSel?.value === 'te-IN' ? 'te-IN' : 'en-IN',
+          voiceLang,
           voiceRate: Number(rateSel?.value) || 0.96
         };
         writeProfile(next);
+        if (window.JonathanLang?.setLanguages) {
+          window.JonathanLang.setLanguages({ contentLang, uiLang });
+        }
         try { localStorage.setItem(VOICE_PREF_KEY, replyChk?.checked ? '1' : '0'); } catch (_) {}
+        if (window.JonathanModules?.alarms?.syncNativeSchedules) {
+          window.JonathanModules.alarms.syncNativeSchedules(ctx);
+        }
         ctx.rerender();
-        ctx.showToast('🎙️ Voice & profile settings saved!');
+        ctx.showToast('🎙️ Profile, language & voice settings saved!');
       });
     }
 
@@ -283,6 +361,17 @@
     getDisplayName() {
       const prof = readProfile();
       return prof.name || 'friend';
+    },
+    setName(name) {
+      const clean = String(name || '').trim();
+      if (!clean) return false;
+      const prof = readProfile();
+      prof.name = clean;
+      writeProfile(prof);
+      return true;
+    },
+    setVoiceRepliesEnabled(enabled) {
+      try { localStorage.setItem(VOICE_PREF_KEY, enabled ? '1' : '0'); } catch (_) {}
     },
     speakWarm,
     stopSpeaking,
