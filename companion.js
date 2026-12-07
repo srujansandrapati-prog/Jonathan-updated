@@ -1,10 +1,12 @@
 /* ============================================================
    JONATHAN — v3.5 PRIVATE OFFLINE COMPANION HUB (WITH VAULT FILE UPLOAD)
-   100% On-Device, Zero-Cloud Modules:
-     1) 📊 Daily & Weekly Summaries (live stats from Slots, Timers, Diary, Prayers & Goals)
-     2) 🎯 Goals Tracker (progress bars, +/- steps, deadlines, categories)
-     3) 🧠 Local Memory Manager (user-approved facts & preferences for Jonathan)
-     4) 📚 Knowledge Vault (notes + multi-file formula sheet upload in IndexedDB + Offline Viewer)
+   v3.5 Fixes:
+   - Unified answered-prayer counting (status === 'answered' || answered === true) (#22)
+   - Accurate Summary analytics: streak matches routine.js (no 30-day cap),
+     weekly completedCount filters out deleted/off-day IDs, topActivities sums raw seconds (#56)
+   - Live partial-DOM search for Memory & Vault without full rerender or lost cursor/drafts (#57)
+   - Copies Vault file uploads into standalone Blobs before saving in IndexedDB (#58)
+   - Two-tap delete confirmation for Vault notes & Local Memories (#59)
    ============================================================ */
 (function () {
   window.JonathanModules = window.JonathanModules || {};
@@ -194,7 +196,6 @@
       background: var(--danger-bg);
       color: var(--danger);
     }
-
 
     .comp-file-chips {
       display: flex;
@@ -407,6 +408,12 @@
     return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
   }
 
+  function addDaysObj(dateObj, delta) {
+    const d = new Date(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate());
+    d.setDate(d.getDate() + delta);
+    return d;
+  }
+
   function getLastNDates(n = 7) {
     const out = [];
     const now = new Date();
@@ -440,10 +447,9 @@
     return hits / words.length;
   }
 
-
   /* ============================================================
      1B. DEDICATED OFFLINE INDEXEDDB FOR VAULT ATTACHMENTS (v3.5)
-     Stores PDFs, formula sheet images & study files without localStorage limits
+     Stores standalone Blob copies so Android WebView never loses file handles
      ============================================================ */
   const VAULT_FILES_DB = 'jonathan_vault_files_db';
   const VAULT_FILES_STORE = 'files';
@@ -477,12 +483,22 @@
   }
 
   async function saveVaultFileBlob(fileObj) {
+    const mimeType = String(fileObj.type || guessMimeFromName(fileObj.name));
+    let storedBlob = fileObj;
+    // Copy raw bytes into a standalone Blob so Android WebView never loses access after reload
+    if ((Number(fileObj.size) || 0) <= 50 * 1024 * 1024 && typeof fileObj.arrayBuffer === 'function') {
+      try {
+        const buf = await fileObj.arrayBuffer();
+        storedBlob = new Blob([buf], { type: mimeType });
+      } catch (_) {}
+    }
+
     const rec = {
       id: genId('vfile'),
       name: String(fileObj.name || 'Attachment'),
-      mimeType: String(fileObj.type || guessMimeFromName(fileObj.name)),
-      size: Number(fileObj.size) || 0,
-      blob: fileObj,
+      mimeType,
+      size: Number(fileObj.size) || storedBlob.size || 0,
+      blob: storedBlob,
       createdAt: new Date().toISOString()
     };
     await runVaultFileTx('readwrite', (s) => s.put(rec));
@@ -753,7 +769,9 @@
     showVaultForm: false,
     editingVaultId: null,
     vaultDraft: { title: '', category: 'study', tags: '', content: '', existingFiles: [], pendingFiles: [], removedFileIds: [] },
-    confirmDelId: null
+    confirmDelId: null,
+    confirmMemDelId: null,
+    confirmVaultDelId: null
   };
 
   function persistSubTab(tab) {
@@ -981,7 +999,7 @@
         const daySlots = slots.filter((s) => Array.isArray(s.repeatDays) && s.repeatDays.includes(dayKey));
         scheduledCount += daySlots.length;
         const doneList = Array.isArray(checksMap[ds]) ? checksMap[ds] : [];
-        completedCount += doneList.length;
+        completedCount += doneList.filter((id) => daySlots.some((s) => s.id === id)).length;
       }
     } else {
       const todaySlots = slots.filter((s) => Array.isArray(s.repeatDays) && s.repeatDays.includes(todayKey));
@@ -990,44 +1008,45 @@
       completedCount = doneToday.filter((id) => todaySlots.some((s) => s.id === id)).length;
     }
 
-    // Focus / Timer sessions
+    // Focus / Timer sessions (sum raw seconds first to avoid per-session rounding drift)
     const sessions = (state.timerSessions || []).filter((s) => {
       const rawDate = s.date || (s.startTime ? toLocalDateStr(new Date(s.startTime)) : '');
       return dateSet.has(rawDate);
     });
 
     let totalSeconds = 0;
-    const bySlotMins = {};
+    const bySlotSecs = {};
     for (const sess of sessions) {
       const secs = Number(sess.durationSeconds || sess.duration || 0);
       totalSeconds += secs;
       const sName = sess.slotName || slots.find((x) => x.id === sess.slotId)?.name || 'Focus Session';
-      bySlotMins[sName] = (bySlotMins[sName] || 0) + Math.round(secs / 60);
+      bySlotSecs[sName] = (bySlotSecs[sName] || 0) + secs;
     }
     const totalFocusMins = Math.round(totalSeconds / 60);
-    const topActivities = Object.entries(bySlotMins)
+    const topActivities = Object.entries(bySlotSecs)
       .sort((a, b) => b[1] - a[1])
-      .slice(0, 4);
+      .slice(0, 4)
+      .map(([name, secs]) => [name, Math.max(1, Math.round(secs / 60))]);
 
     // Diary entries
     const diaryCount = (state.diaryEntries || []).filter((e) => dateSet.has(e.date)).length;
 
-    // Goals & Prayers
+    // Goals & Prayers (unified status/answered check)
     const goals = listGoals();
     const goalsDone = goals.filter((g) => g.completed).length;
     const prayers = readJsonLS(PRAYERS_KEY, []);
-    const activePrayers = Array.isArray(prayers) ? prayers.filter((p) => !p.answered).length : 0;
-    const answeredPrayers = Array.isArray(prayers) ? prayers.filter((p) => p.answered).length : 0;
+    const isAns = (p) => Boolean(p && (p.status === 'answered' || p.answered === true));
+    const activePrayers = Array.isArray(prayers) ? prayers.filter((p) => !isAns(p)).length : 0;
+    const answeredPrayers = Array.isArray(prayers) ? prayers.filter(isAns).length : 0;
 
-    // Routine streak (consecutive days with >= 1 completed slot or diary entry)
+    // Routine consistency streak (matches routine.js: today or yesterday fallback, up to 3650 days)
+    const hasCheck = (ds) => Array.isArray(checksMap[ds]) && checksMap[ds].length > 0;
     let streakDays = 0;
     const now = new Date();
-    for (let i = 0; i < 30; i++) {
-      const ds = toLocalDateStr(new Date(now.getFullYear(), now.getMonth(), now.getDate() - i));
-      const hasSlot = Array.isArray(checksMap[ds]) && checksMap[ds].length > 0;
-      const hasDiary = (state.diaryEntries || []).some((e) => e.date === ds);
-      if (hasSlot || hasDiary) streakDays += 1;
-      else if (i > 0) break;
+    let cursor = hasCheck(todayStr) ? now : addDaysObj(now, -1);
+    while (hasCheck(toLocalDateStr(cursor)) && streakDays < 3650) {
+      streakDays += 1;
+      cursor = addDaysObj(cursor, -1);
     }
 
     const completionPct = scheduledCount > 0 ? Math.min(100, Math.round((completedCount / scheduledCount) * 100)) : 0;
@@ -1228,10 +1247,48 @@
     `;
   }
 
-  function renderMemoryView(ctx) {
+  function renderMemoryListInner(ctx) {
     const esc = ctx.escapeHtml;
     const allMems = listMemories();
     const visible = state.memSearch ? searchMemories(state.memSearch) : allMems;
+
+    if (visible.length === 0) {
+      return `<section class="card empty-state">
+        <div class="empty-icon">🧠</div>
+        <div class="empty-title">${allMems.length === 0 ? 'No local memories yet' : 'No matching memories'}</div>
+        <p class="muted">You stay in complete control—view, pin, or delete anything Jonathan remembers at any time.</p>
+      </section>`;
+    }
+
+    return `<div class="comp-list">
+      ${visible
+        .map((m) => {
+          const isConfirm = state.confirmMemDelId === m.id;
+          return `
+            <article class="comp-item ${m.pinned ? 'pinned' : ''}">
+              <div class="comp-item-title" style="font-weight:600;">${m.pinned ? '📌 ' : ''}${esc(m.text)}</div>
+              <div class="comp-item-meta">
+                <span class="comp-tag">${esc(m.category || 'personal')}</span>
+                <span>${esc((m.createdAt || '').slice(0, 10))}</span>
+              </div>
+              <div class="comp-actions">
+                <button type="button" class="comp-mini-btn" data-mem-pin="${esc(m.id)}">${m.pinned ? 'Unpin' : '📌 Pin'}</button>
+                ${
+                  isConfirm
+                    ? `<button type="button" class="comp-mini-btn danger" data-mem-del-confirm="${esc(m.id)}">Tap to Forget</button>`
+                    : `<button type="button" class="comp-mini-btn danger" data-mem-del="${esc(m.id)}">🗑️ Forget</button>`
+                }
+              </div>
+            </article>
+          `;
+        })
+        .join('')}
+    </div>`;
+  }
+
+  function renderMemoryView(ctx) {
+    const esc = ctx.escapeHtml;
+    const allMems = listMemories();
 
     return `
       <section class="card">
@@ -1265,35 +1322,11 @@
           : ''
       }
 
-      ${
-        visible.length === 0
-          ? `<section class="card empty-state">
-               <div class="empty-icon">🧠</div>
-               <div class="empty-title">${allMems.length === 0 ? 'No local memories yet' : 'No matching memories'}</div>
-               <p class="muted">You stay in complete control—view, pin, or delete anything Jonathan remembers at any time.</p>
-             </section>`
-          : `<div class="comp-list">
-               ${visible
-                 .map((m) => `
-                   <article class="comp-item ${m.pinned ? 'pinned' : ''}">
-                     <div class="comp-item-title" style="font-weight:600;">${m.pinned ? '📌 ' : ''}${esc(m.text)}</div>
-                     <div class="comp-item-meta">
-                       <span class="comp-tag">${esc(m.category || 'personal')}</span>
-                       <span>${esc((m.createdAt || '').slice(0, 10))}</span>
-                     </div>
-                     <div class="comp-actions">
-                       <button type="button" class="comp-mini-btn" data-mem-pin="${esc(m.id)}">${m.pinned ? 'Unpin' : '📌 Pin'}</button>
-                       <button type="button" class="comp-mini-btn danger" data-mem-del="${esc(m.id)}">🗑️ Forget</button>
-                     </div>
-                   </article>
-                 `)
-                 .join('')}
-             </div>`
-      }
+      <div id="comp-mem-list-wrap">${renderMemoryListInner(ctx)}</div>
     `;
   }
 
-  function renderVaultView(ctx) {
+  function renderVaultListInner(ctx) {
     const esc = ctx.escapeHtml;
     const allNotes = listVault();
     let visible = state.vaultSearch ? searchVault(state.vaultSearch) : allNotes;
@@ -1301,6 +1334,63 @@
       visible = visible.filter((n) => n.category === state.vaultFilter);
     }
 
+    if (visible.length === 0) {
+      return `<section class="card empty-state">
+        <div class="empty-icon">📚</div>
+        <div class="empty-title">${allNotes.length === 0 ? 'Your Knowledge Vault is empty' : 'No matching notes'}</div>
+        <p class="muted">Upload PDF formula sheets, handwritten note photos, or type/dictate study &amp; Bible insights—100% offline.</p>
+      </section>`;
+    }
+
+    return `<div class="comp-list">
+      ${visible
+        .map((n) => {
+          const files = Array.isArray(n.files) ? n.files : [];
+          const isConfirm = state.confirmVaultDelId === n.id;
+          const filesHtml = files.length
+            ? `<div class="comp-file-chips">
+                 ${files
+                   .map((f, idx) => `
+                     <button type="button" class="comp-file-chip" data-vault-open-file="${esc(n.id)}" data-file-idx="${idx}">
+                       <span>${getFileIcon(f.name, f.mimeType)}</span>
+                       <span class="comp-file-chip-name">${esc(f.name)}</span>
+                       <span class="comp-file-chip-size">${formatFileSize(f.size)}</span>
+                     </button>
+                   `)
+                   .join('')}
+               </div>`
+            : '';
+          return `
+            <article class="comp-item">
+              <div class="comp-item-title">${esc(n.title)}</div>
+              ${n.content ? `<div class="comp-item-body">${esc(n.content)}</div>` : ''}
+              ${filesHtml}
+              <div class="comp-item-meta">
+                <span class="comp-tag">${esc(n.category || 'study')}</span>
+                ${files.length ? `<span class="comp-tag" style="background:#fef3c7;color:#92400e;">📎 ${files.length} file${files.length > 1 ? 's' : ''}</span>` : ''}
+                ${(n.tags || []).map((t) => `<span class="comp-tag" style="background:var(--surface-soft);color:var(--text-muted);">#${esc(t)}</span>`).join('')}
+                <span>${esc((n.updatedAt || n.createdAt || '').slice(0, 10))}</span>
+              </div>
+              <div class="comp-actions">
+                ${n.content ? `<button type="button" class="comp-mini-btn" data-vault-speak="${esc(n.id)}">🔊 Listen</button>` : ''}
+                ${files.length ? `<button type="button" class="comp-mini-btn primary" data-vault-open-file="${esc(n.id)}" data-file-idx="0">👁️ View File</button>` : ''}
+                <button type="button" class="comp-mini-btn" data-vault-edit="${esc(n.id)}">Edit</button>
+                ${
+                  isConfirm
+                    ? `<button type="button" class="comp-mini-btn danger" data-vault-del-confirm="${esc(n.id)}">Tap to Delete</button>`
+                    : `<button type="button" class="comp-mini-btn danger" data-vault-del="${esc(n.id)}">Delete</button>`
+                }
+              </div>
+            </article>
+          `;
+        })
+        .join('')}
+    </div>`;
+  }
+
+  function renderVaultView(ctx) {
+    const esc = ctx.escapeHtml;
+    const allNotes = listVault();
     const existingDraftFiles = Array.isArray(state.vaultDraft.existingFiles) ? state.vaultDraft.existingFiles : [];
     const pendingDraftFiles = Array.isArray(state.vaultDraft.pendingFiles) ? state.vaultDraft.pendingFiles : [];
     const totalDraftFiles = existingDraftFiles.length + pendingDraftFiles.length;
@@ -1412,53 +1502,7 @@
         </select>
       </div>
 
-      ${
-        visible.length === 0
-          ? `<section class="card empty-state">
-               <div class="empty-icon">📚</div>
-               <div class="empty-title">${allNotes.length === 0 ? 'Your Knowledge Vault is empty' : 'No matching notes'}</div>
-               <p class="muted">Upload PDF formula sheets, handwritten note photos, or type/dictate study &amp; Bible insights—100% offline.</p>
-             </section>`
-          : `<div class="comp-list">
-               ${visible
-                 .map((n) => {
-                   const files = Array.isArray(n.files) ? n.files : [];
-                   const filesHtml = files.length
-                     ? `<div class="comp-file-chips">
-                          ${files
-                            .map((f, idx) => `
-                              <button type="button" class="comp-file-chip" data-vault-open-file="${esc(n.id)}" data-file-idx="${idx}">
-                                <span>${getFileIcon(f.name, f.mimeType)}</span>
-                                <span class="comp-file-chip-name">${esc(f.name)}</span>
-                                <span class="comp-file-chip-size">${formatFileSize(f.size)}</span>
-                              </button>
-                            `)
-                            .join('')}
-                        </div>`
-                     : '';
-                   return `
-                     <article class="comp-item">
-                       <div class="comp-item-title">${esc(n.title)}</div>
-                       ${n.content ? `<div class="comp-item-body">${esc(n.content)}</div>` : ''}
-                       ${filesHtml}
-                       <div class="comp-item-meta">
-                         <span class="comp-tag">${esc(n.category || 'study')}</span>
-                         ${files.length ? `<span class="comp-tag" style="background:#fef3c7;color:#92400e;">📎 ${files.length} file${files.length > 1 ? 's' : ''}</span>` : ''}
-                         ${(n.tags || []).map((t) => `<span class="comp-tag" style="background:var(--surface-soft);color:var(--text-muted);">#${esc(t)}</span>`).join('')}
-                         <span>${esc((n.updatedAt || n.createdAt || '').slice(0, 10))}</span>
-                       </div>
-                       <div class="comp-actions">
-                         ${n.content ? `<button type="button" class="comp-mini-btn" data-vault-speak="${esc(n.id)}">🔊 Listen</button>` : ''}
-                         ${files.length ? `<button type="button" class="comp-mini-btn primary" data-vault-open-file="${esc(n.id)}" data-file-idx="0">👁️ View File</button>` : ''}
-                         <button type="button" class="comp-mini-btn" data-vault-edit="${esc(n.id)}">Edit</button>
-                         <button type="button" class="comp-mini-btn danger" data-vault-del="${esc(n.id)}">Delete</button>
-                       </div>
-                     </article>
-                   `;
-                 })
-                 .join('')}
-             </div>`
-      }
+      <div id="comp-vault-list-wrap">${renderVaultListInner(ctx)}</div>
     `;
   }
 
@@ -1482,9 +1526,106 @@
     return nav + body;
   }
 
+  function bindMemoryListEvents(root, ctx) {
+    if (!root) return;
+    root.querySelectorAll('[data-mem-pin]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.memPin;
+        const list = listMemories().map((m) => (m.id === id ? { ...m, pinned: !m.pinned } : m));
+        state.memories = list;
+        writeJsonLS(MEMORIES_KEY, list);
+        root.innerHTML = renderMemoryListInner(ctx);
+        bindMemoryListEvents(root, ctx);
+      });
+    });
+
+    root.querySelectorAll('[data-mem-del]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.confirmMemDelId = btn.dataset.memDel;
+        root.innerHTML = renderMemoryListInner(ctx);
+        bindMemoryListEvents(root, ctx);
+      });
+    });
+
+    root.querySelectorAll('[data-mem-del-confirm]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        deleteMemory(btn.dataset.memDelConfirm);
+        state.confirmMemDelId = null;
+        if (window.JonathanBrainBridge?.refreshSemanticIndex) {
+          window.JonathanBrainBridge.refreshSemanticIndex(ctx);
+        }
+        ctx.rerender();
+        ctx.showToast('Memory removed.');
+      });
+    });
+  }
+
+  function bindVaultListEvents(root, ctx) {
+    if (!root) return;
+    root.querySelectorAll('[data-vault-open-file]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const note = listVault().find((x) => x.id === btn.dataset.vaultOpenFile);
+        const idx = Number(btn.dataset.fileIdx) || 0;
+        if (note) openVaultFileViewer(note, idx, ctx);
+      });
+    });
+
+    root.querySelectorAll('[data-vault-speak]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const note = listVault().find((x) => x.id === btn.dataset.vaultSpeak);
+        if (note && window.JonathanModules?.voice?.speakWarm) {
+          window.JonathanModules.voice.speakWarm(`${note.title}. ${note.content}`);
+        }
+      });
+    });
+
+    root.querySelectorAll('[data-vault-edit]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const note = listVault().find((x) => x.id === btn.dataset.vaultEdit);
+        if (!note) return;
+        state.editingVaultId = note.id;
+        state.confirmVaultDelId = null;
+        state.vaultDraft = {
+          title: note.title || '',
+          category: note.category || 'study',
+          tags: (note.tags || []).join(', '),
+          content: note.content || '',
+          existingFiles: Array.isArray(note.files) ? [...note.files] : [],
+          pendingFiles: [],
+          removedFileIds: []
+        };
+        state.showVaultForm = true;
+        ctx.rerender();
+      });
+    });
+
+    root.querySelectorAll('[data-vault-del]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.confirmVaultDelId = btn.dataset.vaultDel;
+        root.innerHTML = renderVaultListInner(ctx);
+        bindVaultListEvents(root, ctx);
+      });
+    });
+
+    root.querySelectorAll('[data-vault-del-confirm]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        deleteVaultNote(btn.dataset.vaultDelConfirm);
+        state.confirmVaultDelId = null;
+        if (window.JonathanBrainBridge?.refreshSemanticIndex) {
+          window.JonathanBrainBridge.refreshSemanticIndex(ctx);
+        }
+        ctx.rerender();
+        ctx.showToast('Vault note & attachments deleted.');
+      });
+    });
+  }
+
   function bindHub(container, ctx) {
     container.querySelectorAll('[data-comp-sub]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        state.confirmDelId = null;
+        state.confirmMemDelId = null;
+        state.confirmVaultDelId = null;
         persistSubTab(btn.dataset.compSub);
         ctx.rerender();
       });
@@ -1570,7 +1711,7 @@
       });
     });
 
-    // Memory bindings
+    // Memory bindings (partial-DOM live search preserves focus & unsaved add-form input)
     container.querySelector('#comp-mem-form')?.addEventListener('submit', (e) => {
       e.preventDefault();
       const txt = container.querySelector('#cm-text')?.value || '';
@@ -1584,33 +1725,18 @@
       ctx.showToast('🧠 Saved to local memory!');
     });
 
+    const memListWrap = container.querySelector('#comp-mem-list-wrap');
+    bindMemoryListEvents(memListWrap, ctx);
+
     const memSearchEl = container.querySelector('#cm-search');
-    if (memSearchEl) {
+    if (memSearchEl && memListWrap) {
       memSearchEl.addEventListener('input', () => {
         state.memSearch = memSearchEl.value;
-        ctx.rerender();
-        const nextInp = document.querySelector('#cm-search');
-        if (nextInp) { nextInp.focus(); nextInp.selectionStart = nextInp.selectionEnd = nextInp.value.length; }
+        state.confirmMemDelId = null;
+        memListWrap.innerHTML = renderMemoryListInner(ctx);
+        bindMemoryListEvents(memListWrap, ctx);
       });
     }
-
-    container.querySelectorAll('[data-mem-pin]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const id = btn.dataset.memPin;
-        const list = listMemories().map((m) => (m.id === id ? { ...m, pinned: !m.pinned } : m));
-        state.memories = list;
-        writeJsonLS(MEMORIES_KEY, list);
-        ctx.rerender();
-      });
-    });
-
-    container.querySelectorAll('[data-mem-del]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        deleteMemory(btn.dataset.memDel);
-        ctx.rerender();
-        ctx.showToast('Memory removed.');
-      });
-    });
 
     // Vault bindings
     const resetVaultDraft = () => {
@@ -1646,7 +1772,6 @@
         if (!state.vaultDraft.title.trim() && f.name) {
           state.vaultDraft.title = titleFromFilename(f.name);
         }
-        // Auto-import readable text/markdown notes if content box is still empty
         if (!state.vaultDraft.content.trim() && isTextLikeFile(f.name, f.type) && f.size <= 160000) {
           try {
             const txt = await f.text();
@@ -1798,63 +1923,26 @@
       ctx.showToast('📚 Saved to Knowledge Vault!');
     });
 
+    const vaultListWrap = container.querySelector('#comp-vault-list-wrap');
+    bindVaultListEvents(vaultListWrap, ctx);
+
     const vSearchEl = container.querySelector('#cv-search');
-    if (vSearchEl) {
+    if (vSearchEl && vaultListWrap) {
       vSearchEl.addEventListener('input', () => {
         state.vaultSearch = vSearchEl.value;
-        ctx.rerender();
-        const nextInp = document.querySelector('#cv-search');
-        if (nextInp) { nextInp.focus(); nextInp.selectionStart = nextInp.selectionEnd = nextInp.value.length; }
+        state.confirmVaultDelId = null;
+        vaultListWrap.innerHTML = renderVaultListInner(ctx);
+        bindVaultListEvents(vaultListWrap, ctx);
       });
     }
 
     container.querySelector('#cv-filter')?.addEventListener('change', (e) => {
       state.vaultFilter = e.target.value || 'all';
-      ctx.rerender();
-    });
-
-    container.querySelectorAll('[data-vault-open-file]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const note = listVault().find((x) => x.id === btn.dataset.vaultOpenFile);
-        const idx = Number(btn.dataset.fileIdx) || 0;
-        if (note) openVaultFileViewer(note, idx, ctx);
-      });
-    });
-
-    container.querySelectorAll('[data-vault-speak]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const note = listVault().find((x) => x.id === btn.dataset.vaultSpeak);
-        if (note && window.JonathanModules?.voice?.speakWarm) {
-          window.JonathanModules.voice.speakWarm(`${note.title}. ${note.content}`);
-        }
-      });
-    });
-
-    container.querySelectorAll('[data-vault-edit]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const note = listVault().find((x) => x.id === btn.dataset.vaultEdit);
-        if (!note) return;
-        state.editingVaultId = note.id;
-        state.vaultDraft = {
-          title: note.title || '',
-          category: note.category || 'study',
-          tags: (note.tags || []).join(', '),
-          content: note.content || '',
-          existingFiles: Array.isArray(note.files) ? [...note.files] : [],
-          pendingFiles: [],
-          removedFileIds: []
-        };
-        state.showVaultForm = true;
-        ctx.rerender();
-      });
-    });
-
-    container.querySelectorAll('[data-vault-del]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        deleteVaultNote(btn.dataset.vaultDel);
-        ctx.rerender();
-        ctx.showToast('Vault note & attachments deleted.');
-      });
+      state.confirmVaultDelId = null;
+      if (vaultListWrap) {
+        vaultListWrap.innerHTML = renderVaultListInner(ctx);
+        bindVaultListEvents(vaultListWrap, ctx);
+      }
     });
   }
 
@@ -1873,7 +1961,6 @@
           state.timerSessions = (await ctx.db.getAll(ctx.STORES.TIMER_SESSIONS)) || [];
         }
       } catch (_) {}
-      // Request durable Android WebView storage persistence silently
       try {
         if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
       } catch (_) {}
