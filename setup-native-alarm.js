@@ -2,14 +2,16 @@
    JONATHAN v3.5 — NATIVE ANDROID SETUP INJECTOR
    Run automatically by GitHub Actions after `npx cap sync android`.
    Injects:
-     1) JonathanAlarmService.java  (Looping Alarm / Slot Reminder Service + Full-Screen Intent)
-     2) JonathanAlarmReceiver.java (Exact AlarmClock BroadcastReceiver)
-     3) JonathanAlarmPlugin.java   (Capacitor 8 bridge for Alarms, Slot Reminders & App Shortcuts)
-     4) MainActivity.java          (Lock-screen wake, Shortcut intent handler & plugin registration)
-     5) Custom Adaptive App Icon   (Navy-to-Royal-Blue J emblem vector, replaces default Capacitor icon)
-     6) Navy-Blue Splash Screen    (Android 12+ Theme.SplashScreen + brand colors)
-     7) Home-Screen App Shortcuts  (Long-press icon: Talk, Voice Diary, Daily Summary, Alarms)
-     8) AndroidManifest.xml        (Permissions, Queries, Receiver, Service, Shortcuts metadata)
+     1) JonathanAlarmStorage.java  (SharedPreferences persistence, native repeat & ringtone cache)
+     2) JonathanAlarmService.java  (Looping Alarm / Slot Reminder Service + custom ringtone playback)
+     3) JonathanAlarmReceiver.java (Exact AlarmClock BroadcastReceiver + WakeLock handoff + auto-repeat)
+     4) JonathanBootReceiver.java  (Reschedules all alarms & full-screen slots after phone reboot)
+     5) JonathanAlarmPlugin.java   (Capacitor 8 bridge: Alarms, Slot Reminders, Ringtone Cache, Shortcuts)
+     6) MainActivity.java          (Dynamic lock-screen wake + FLAG_KEEP_SCREEN_ON + consumed intents)
+     7) Custom Adaptive App Icon   (Navy-to-Royal-Blue J emblem vector)
+     8) Navy-Blue Splash Screen    (Android 12+ Theme.SplashScreen + brand colors)
+     9) Home-Screen App Shortcuts  (Long-press icon: Talk, Voice Diary, Daily Summary, Alarms)
+    10) AndroidManifest.xml        (Permissions incl. RECEIVE_BOOT_COMPLETED, Receivers, Service, Shortcuts)
    ============================================================ */
 const fs = require('fs');
 const path = require('path');
@@ -32,8 +34,242 @@ const PKG_DIR = path.join('android', 'app', 'src', 'main', 'java', ...APP_ID.spl
 fs.mkdirSync(PKG_DIR, { recursive: true });
 
 /* ============================================================
-   1. JAVA NATIVE ALARM, FULL-SCREEN SLOT & SHORTCUT CLASSES
+   1. JAVA NATIVE ALARM, REBOOT PERSISTENCE & SHORTCUT CLASSES
    ============================================================ */
+const alarmStorageJava = `package ${APP_ID};
+
+import android.app.AlarmManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import org.json.JSONObject;
+import java.io.File;
+import java.util.Calendar;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+
+public class JonathanAlarmStorage {
+    private static final String PREFS_NAME = "jonathan_native_alarms_v35";
+    private static final String[] WEEKDAYS = new String[]{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+
+    private static SharedPreferences prefs(Context ctx) {
+        return ctx.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    public static void saveAlarmSpec(Context ctx, int reqCode, JSONObject spec) {
+        try {
+            prefs(ctx).edit().putString("rc_" + reqCode, spec.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+
+    public static JSONObject getAlarmSpec(Context ctx, int reqCode) {
+        try {
+            String raw = prefs(ctx).getString("rc_" + reqCode, null);
+            return raw != null ? new JSONObject(raw) : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public static void removeAlarmSpec(Context ctx, int reqCode) {
+        try {
+            prefs(ctx).edit().remove("rc_" + reqCode).apply();
+        } catch (Exception ignored) {}
+    }
+
+    public static String sanitizeId(String raw) {
+        if (raw == null) return "";
+        return raw.replaceAll("[^a-zA-Z0-9_-]", "_");
+    }
+
+    public static File getRingtonesDir(Context ctx) {
+        File dir = new File(ctx.getApplicationContext().getFilesDir(), "ringtones");
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+        return dir;
+    }
+
+    public static File getRingtoneFile(Context ctx, String ringtoneId) {
+        if (ringtoneId == null || ringtoneId.trim().isEmpty()) return null;
+        String safe = sanitizeId(ringtoneId.trim());
+        if (safe.isEmpty()) return null;
+        File dir = getRingtonesDir(ctx);
+        File[] files = dir.listFiles();
+        if (files == null) return null;
+        String prefix = safe + ".";
+        for (File f : files) {
+            if (f != null && f.isFile() && f.length() > 0 && (f.getName().equals(safe) || f.getName().startsWith(prefix))) {
+                return f;
+            }
+        }
+        return null;
+    }
+
+    public static long computeNextTriggerMs(String timeHHMM, String repeatDaysCsv, long afterMs) {
+        if (timeHHMM == null || !timeHHMM.contains(":")) return -1L;
+        try {
+            String[] parts = timeHHMM.trim().split(":");
+            int h = Integer.parseInt(parts[0]);
+            int m = Integer.parseInt(parts[1]);
+            Set<String> allowed = new HashSet<>();
+            if (repeatDaysCsv != null && !repeatDaysCsv.trim().isEmpty()) {
+                for (String token : repeatDaysCsv.split(",")) {
+                    String clean = token.trim();
+                    if (!clean.isEmpty()) allowed.add(clean);
+                }
+            }
+            boolean isOneTime = allowed.isEmpty();
+
+            Calendar base = Calendar.getInstance();
+            base.setTimeInMillis(afterMs);
+            for (int dayOffset = 0; dayOffset <= 8; dayOffset++) {
+                Calendar cand = (Calendar) base.clone();
+                cand.add(Calendar.DAY_OF_YEAR, dayOffset);
+                cand.set(Calendar.HOUR_OF_DAY, h);
+                cand.set(Calendar.MINUTE, m);
+                cand.set(Calendar.SECOND, 0);
+                cand.set(Calendar.MILLISECOND, 0);
+                if (cand.getTimeInMillis() <= afterMs) continue;
+                int dowIdx = cand.get(Calendar.DAY_OF_WEEK) - 1;
+                if (dowIdx < 0 || dowIdx >= WEEKDAYS.length) continue;
+                String dayKey = WEEKDAYS[dowIdx];
+                if (isOneTime || allowed.contains(dayKey)) {
+                    return cand.getTimeInMillis();
+                }
+            }
+        } catch (Exception ignored) {}
+        return -1L;
+    }
+
+    public static boolean scheduleExact(Context ctx, int reqCode, long triggerAtMs, JSONObject spec) {
+        AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+        if (am == null || spec == null) return false;
+
+        Intent intent = new Intent(ctx, JonathanAlarmReceiver.class);
+        intent.putExtra("request_code", reqCode);
+        intent.putExtra("alarm_mode", spec.optString("mode", "alarm"));
+        intent.putExtra("alarm_id", spec.optString("id", "alarm"));
+        intent.putExtra("alarm_label", spec.optString("label", "Morning Wake Up"));
+        intent.putExtra("alarm_challenge", spec.optString("challenge", "math"));
+        intent.putExtra("alarm_difficulty", spec.optString("difficulty", "medium"));
+        intent.putExtra("alarm_ringtone", spec.optString("ringtoneMediaId", ""));
+        intent.putExtra("slot_notes", spec.optString("slotNotes", ""));
+        intent.putExtra("slot_time", spec.optString("slotTime", ""));
+        intent.putExtra("sound_type", spec.optString("soundType", "alarm"));
+
+        PendingIntent opPi = PendingIntent.getBroadcast(
+            ctx,
+            reqCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+
+        Intent showIntent = new Intent(ctx, MainActivity.class);
+        PendingIntent showPi = PendingIntent.getActivity(
+            ctx,
+            reqCode + 5000,
+            showIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+
+        AlarmManager.AlarmClockInfo info = new AlarmManager.AlarmClockInfo(triggerAtMs, showPi);
+        am.setAlarmClock(info, opPi);
+        return true;
+    }
+
+    public static void cancelExact(Context ctx, int reqCode) {
+        AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+        if (am == null) return;
+        Intent intent = new Intent(ctx, JonathanAlarmReceiver.class);
+        PendingIntent opPi = PendingIntent.getBroadcast(
+            ctx,
+            reqCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+        am.cancel(opPi);
+    }
+
+    /** Called natively by JonathanAlarmReceiver right when an alarm fires so repeating alarms never miss future days. */
+    public static void rescheduleNextAfterFire(Context ctx, int reqCode) {
+        if (reqCode <= 0) return;
+        JSONObject spec = getAlarmSpec(ctx, reqCode);
+        if (spec == null) return;
+        String repeatDaysCsv = spec.optString("repeatDaysCsv", "").trim();
+        String timeHHMM = spec.optString("timeHHMM", "").trim();
+        if (repeatDaysCsv.isEmpty() || timeHHMM.isEmpty()) {
+            removeAlarmSpec(ctx, reqCode);
+            return;
+        }
+        long nextMs = computeNextTriggerMs(timeHHMM, repeatDaysCsv, System.currentTimeMillis() + 61000L);
+        if (nextMs > 0) {
+            try {
+                spec.put("triggerAtMs", nextMs);
+                saveAlarmSpec(ctx, reqCode, spec);
+                scheduleExact(ctx, reqCode, nextMs, spec);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    /** Called natively after phone reboot, app update, or timezone change. */
+    public static void rescheduleAllFromStorage(Context ctx) {
+        Map<String, ?> all = prefs(ctx).getAll();
+        if (all == null || all.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        for (Map.Entry<String, ?> entry : all.entrySet()) {
+            String key = entry.getKey();
+            if (key == null || !key.startsWith("rc_")) continue;
+            try {
+                int reqCode = Integer.parseInt(key.substring(3));
+                JSONObject spec = new JSONObject(String.valueOf(entry.getValue()));
+                long triggerAtMs = spec.optLong("triggerAtMs", -1L);
+                String repeatDaysCsv = spec.optString("repeatDaysCsv", "").trim();
+                String timeHHMM = spec.optString("timeHHMM", "").trim();
+
+                if (triggerAtMs > now + 2000L) {
+                    scheduleExact(ctx, reqCode, triggerAtMs, spec);
+                } else if (!repeatDaysCsv.isEmpty() && !timeHHMM.isEmpty()) {
+                    long nextMs = computeNextTriggerMs(timeHHMM, repeatDaysCsv, now + 2000L);
+                    if (nextMs > 0) {
+                        spec.put("triggerAtMs", nextMs);
+                        saveAlarmSpec(ctx, reqCode, spec);
+                        scheduleExact(ctx, reqCode, nextMs, spec);
+                    }
+                } else {
+                    removeAlarmSpec(ctx, reqCode);
+                }
+            } catch (Exception ignored) {}
+        }
+    }
+}
+`;
+
+const bootReceiverJava = `package ${APP_ID};
+
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+
+public class JonathanBootReceiver extends BroadcastReceiver {
+    @Override
+    public void onReceive(Context context, Intent intent) {
+        if (context == null || intent == null) return;
+        String act = intent.getAction();
+        if (
+            Intent.ACTION_BOOT_COMPLETED.equals(act) ||
+            Intent.ACTION_MY_PACKAGE_REPLACED.equals(act) ||
+            Intent.ACTION_TIME_CHANGED.equals(act) ||
+            Intent.ACTION_TIMEZONE_CHANGED.equals(act)
+        ) {
+            JonathanAlarmStorage.rescheduleAllFromStorage(context);
+        }
+    }
+}
+`;
+
 const alarmServiceJava = `package ${APP_ID};
 
 import android.app.Notification;
@@ -54,6 +290,7 @@ import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
 import androidx.core.app.NotificationCompat;
+import java.io.File;
 
 public class JonathanAlarmService extends Service {
     public static final String ALARM_CHANNEL_ID = "jonathan_alarm_channel_v1";
@@ -72,7 +309,14 @@ public class JonathanAlarmService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        String action = intent != null ? intent.getAction() : null;
+        // Guard against OS restarting service with null intent (prevents phantom alarms)
+        if (intent == null) {
+            JonathanAlarmReceiver.releaseWakeLock();
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
+        String action = intent.getAction();
         if ("STOP_ALARM".equals(action)) {
             stopAlarmNow();
             stopSelf();
@@ -88,15 +332,16 @@ public class JonathanAlarmService extends Service {
         String slotNotes = safeExtra(intent, "slot_notes", "");
         String slotTime = safeExtra(intent, "slot_time", "");
         String soundType = safeExtra(intent, "sound_type", "slot_reminder".equals(mode) ? "ringtone" : "alarm");
+        String triggerToken = safeExtra(intent, "trigger_token", alarmId + "_" + System.currentTimeMillis());
 
         boolean isSlotMode = "slot_reminder".equals(mode);
 
-        JonathanAlarmPlugin.setPendingAlarm(mode, alarmId, label, challenge, difficulty, ringtone, slotNotes, slotTime, soundType);
         createChannels();
 
         Intent fullScreenIntent = new Intent(this, MainActivity.class);
-        fullScreenIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        fullScreenIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_SINGLE_TOP);
         fullScreenIntent.putExtra("jonathan_alarm_trigger", true);
+        fullScreenIntent.putExtra("trigger_token", triggerToken);
         fullScreenIntent.putExtra("alarm_mode", mode);
         fullScreenIntent.putExtra("alarm_id", alarmId);
         fullScreenIntent.putExtra("alarm_label", label);
@@ -141,17 +386,22 @@ public class JonathanAlarmService extends Service {
             startForeground(NOTIF_ID, notif);
         }
 
+        isRinging = true;
+        JonathanAlarmPlugin.setPendingAlarm(mode, alarmId, label, challenge, difficulty, ringtone, slotNotes, slotTime, soundType, triggerToken);
+
         if (!"silent".equals(soundType)) {
-            startLoopingSound(soundType);
+            startLoopingSound(soundType, ringtone);
         }
         startVibration(isSlotMode);
-        isRinging = true;
+
+        // Safe to release Receiver WakeLock now that Foreground Service is active
+        JonathanAlarmReceiver.releaseWakeLock();
 
         try {
             startActivity(fullScreenIntent);
         } catch (Exception ignored) {}
 
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
 
     private void createChannels() {
@@ -189,8 +439,33 @@ public class JonathanAlarmService extends Service {
         }
     }
 
-    private void startLoopingSound(String soundType) {
+    private void startLoopingSound(String soundType, String ringtoneId) {
         stopMediaPlayer();
+        int usage = "notification".equals(soundType)
+            ? AudioAttributes.USAGE_NOTIFICATION_RINGTONE
+            : AudioAttributes.USAGE_ALARM;
+        AudioAttributes attrs = new AudioAttributes.Builder()
+            .setUsage(usage)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build();
+
+        // 1) Try custom cached ringtone file from Jonathan Media Library first
+        File customFile = JonathanAlarmStorage.getRingtoneFile(this, ringtoneId);
+        if (customFile != null && customFile.exists()) {
+            try {
+                mediaPlayer = new MediaPlayer();
+                mediaPlayer.setDataSource(customFile.getAbsolutePath());
+                mediaPlayer.setAudioAttributes(attrs);
+                mediaPlayer.setLooping(true);
+                mediaPlayer.prepare();
+                mediaPlayer.start();
+                return;
+            } catch (Exception ignored) {
+                stopMediaPlayer();
+            }
+        }
+
+        // 2) Fallback to Android system alarm / ringtone / notification tone
         try {
             Uri soundUri;
             if ("ringtone".equals(soundType)) {
@@ -207,13 +482,6 @@ public class JonathanAlarmService extends Service {
 
             mediaPlayer = new MediaPlayer();
             mediaPlayer.setDataSource(this, soundUri);
-            int usage = "notification".equals(soundType)
-                ? AudioAttributes.USAGE_NOTIFICATION_RINGTONE
-                : AudioAttributes.USAGE_ALARM;
-            AudioAttributes attrs = new AudioAttributes.Builder()
-                .setUsage(usage)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .build();
             mediaPlayer.setAudioAttributes(attrs);
             mediaPlayer.setLooping(true);
             mediaPlayer.prepare();
@@ -252,6 +520,7 @@ public class JonathanAlarmService extends Service {
 
     private void stopAlarmNow() {
         isRinging = false;
+        JonathanAlarmReceiver.releaseWakeLock();
         stopMediaPlayer();
         try {
             if (vibrator != null) vibrator.cancel();
@@ -283,21 +552,52 @@ import android.os.Build;
 import android.os.PowerManager;
 
 public class JonathanAlarmReceiver extends BroadcastReceiver {
+    private static final Object LOCK = new Object();
+    private static PowerManager.WakeLock activeWakeLock = null;
+
+    public static void acquireWakeLock(Context context) {
+        synchronized (LOCK) {
+            try {
+                releaseWakeLockLocked();
+                PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    activeWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Jonathan:AlarmWakeLock");
+                    activeWakeLock.setReferenceCounted(false);
+                    activeWakeLock.acquire(20000L);
+                }
+            } catch (Exception ignored) {}
+        }
+    }
+
+    public static void releaseWakeLock() {
+        synchronized (LOCK) {
+            releaseWakeLockLocked();
+        }
+    }
+
+    private static void releaseWakeLockLocked() {
+        try {
+            if (activeWakeLock != null && activeWakeLock.isHeld()) {
+                activeWakeLock.release();
+            }
+            activeWakeLock = null;
+        } catch (Exception ignored) {}
+    }
+
     @Override
     public void onReceive(Context context, Intent intent) {
-        PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
-        PowerManager.WakeLock wl = null;
-        try {
-            if (pm != null) {
-                wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Jonathan:AlarmWakeLock");
-                wl.acquire(15000L);
-            }
-        } catch (Exception ignored) {}
+        acquireWakeLock(context);
+
+        int reqCode = intent != null ? intent.getIntExtra("request_code", -1) : -1;
+        // Reschedule the next repeating day natively right away (works even if WebView never wakes)
+        JonathanAlarmStorage.rescheduleNextAfterFire(context, reqCode);
 
         Intent svc = new Intent(context, JonathanAlarmService.class);
+        String alarmId = intent != null ? intent.getStringExtra("alarm_id") : "alarm";
+        svc.putExtra("trigger_token", (alarmId != null ? alarmId : "alarm") + "_" + System.currentTimeMillis());
         if (intent != null) {
             svc.putExtra("alarm_mode", intent.getStringExtra("alarm_mode"));
-            svc.putExtra("alarm_id", intent.getStringExtra("alarm_id"));
+            svc.putExtra("alarm_id", alarmId);
             svc.putExtra("alarm_label", intent.getStringExtra("alarm_label"));
             svc.putExtra("alarm_challenge", intent.getStringExtra("alarm_challenge"));
             svc.putExtra("alarm_difficulty", intent.getStringExtra("alarm_difficulty"));
@@ -307,39 +607,43 @@ public class JonathanAlarmReceiver extends BroadcastReceiver {
             svc.putExtra("sound_type", intent.getStringExtra("sound_type"));
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(svc);
-        } else {
-            context.startService(svc);
-        }
-
         try {
-            if (wl != null && wl.isHeld()) wl.release();
-        } catch (Exception ignored) {}
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(svc);
+            } else {
+                context.startService(svc);
+            }
+        } catch (Exception e) {
+            releaseWakeLock();
+        }
     }
 }
 `;
 
 const alarmPluginJava = `package ${APP_ID};
 
-import android.app.AlarmManager;
 import android.app.NotificationManager;
-import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
+import android.util.Base64;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import org.json.JSONObject;
+import java.io.File;
+import java.io.FileOutputStream;
 
 @CapacitorPlugin(name = "JonathanAlarm")
 public class JonathanAlarmPlugin extends Plugin {
     private static JonathanAlarmPlugin activeInstance;
     private static JSObject pendingAlarm = null;
+    private static String lastNotifiedToken = null;
+    private static String stoppedToken = null;
     private static String pendingShortcutAction = null;
 
     @Override
@@ -356,8 +660,17 @@ public class JonathanAlarmPlugin extends Plugin {
         String ringtone,
         String slotNotes,
         String slotTime,
-        String soundType
+        String soundType,
+        String triggerToken
     ) {
+        String token = (triggerToken != null && !triggerToken.isEmpty())
+            ? triggerToken
+            : ((id != null ? id : "alarm") + "_" + System.currentTimeMillis());
+
+        if (token.equals(stoppedToken)) {
+            return;
+        }
+
         JSObject obj = new JSObject();
         obj.put("mode", mode != null ? mode : "alarm");
         obj.put("id", id != null ? id : "alarm");
@@ -368,9 +681,13 @@ public class JonathanAlarmPlugin extends Plugin {
         obj.put("slotNotes", slotNotes != null ? slotNotes : "");
         obj.put("slotTime", slotTime != null ? slotTime : "");
         obj.put("soundType", soundType != null ? soundType : "alarm");
+        obj.put("triggerToken", token);
         obj.put("ringing", true);
         pendingAlarm = obj;
-        if (activeInstance != null) {
+
+        // Deduplicate notifications so Service + MainActivity.onNewIntent never double-trigger
+        if (activeInstance != null && !token.equals(lastNotifiedToken)) {
+            lastNotifiedToken = token;
             activeInstance.notifyListeners("alarmTriggered", obj, true);
         }
     }
@@ -385,9 +702,14 @@ public class JonathanAlarmPlugin extends Plugin {
         }
     }
 
-    public static void handleIncomingIntent(Intent intent) {
-        if (intent == null) return;
+    public static boolean handleIncomingIntent(Intent intent) {
+        if (intent == null) return false;
         if (intent.getBooleanExtra("jonathan_alarm_trigger", false)) {
+            // Consume immediately so activity recreation never re-triggers a dismissed alarm
+            intent.removeExtra("jonathan_alarm_trigger");
+            if (!JonathanAlarmService.isRinging) {
+                return false;
+            }
             setPendingAlarm(
                 intent.getStringExtra("alarm_mode"),
                 intent.getStringExtra("alarm_id"),
@@ -397,17 +719,20 @@ public class JonathanAlarmPlugin extends Plugin {
                 intent.getStringExtra("alarm_ringtone"),
                 intent.getStringExtra("slot_notes"),
                 intent.getStringExtra("slot_time"),
-                intent.getStringExtra("sound_type")
+                intent.getStringExtra("sound_type"),
+                intent.getStringExtra("trigger_token")
             );
-            return;
+            return true;
         }
         Uri data = intent.getData();
         if (data != null && "jonathan".equals(data.getScheme()) && "shortcut".equals(data.getHost())) {
             String pathSeg = data.getLastPathSegment();
+            intent.setData(null);
             if (pathSeg != null && !pathSeg.isEmpty()) {
                 setPendingShortcut(pathSeg);
             }
         }
+        return false;
     }
 
     @PluginMethod
@@ -415,6 +740,51 @@ public class JonathanAlarmPlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("action", pendingShortcutAction != null ? pendingShortcutAction : "");
         pendingShortcutAction = null;
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void cacheRingtoneFile(PluginCall call) {
+        String id = call.getString("id", "");
+        String base64 = call.getString("base64", "");
+        String ext = call.getString("ext", "mp3");
+        String safeId = JonathanAlarmStorage.sanitizeId(id);
+        String safeExt = ext != null ? ext.replaceAll("[^a-zA-Z0-9]", "") : "mp3";
+        if (safeExt.isEmpty()) safeExt = "mp3";
+        if (safeId.isEmpty() || base64 == null || base64.isEmpty()) {
+            call.reject("Missing id or base64 data");
+            return;
+        }
+        try {
+            File dir = JonathanAlarmStorage.getRingtonesDir(getContext());
+            File existing = JonathanAlarmStorage.getRingtoneFile(getContext(), safeId);
+            if (existing != null && existing.exists()) {
+                existing.delete();
+            }
+            byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
+            File outFile = new File(dir, safeId + "." + safeExt);
+            try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                fos.write(bytes);
+                fos.flush();
+            }
+            JSObject ret = new JSObject();
+            ret.put("cached", true);
+            ret.put("path", outFile.getAbsolutePath());
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("Failed to cache ringtone: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void removeRingtoneFile(PluginCall call) {
+        String id = call.getString("id", "");
+        File existing = JonathanAlarmStorage.getRingtoneFile(getContext(), id);
+        if (existing != null && existing.exists()) {
+            existing.delete();
+        }
+        JSObject ret = new JSObject();
+        ret.put("removed", true);
         call.resolve(ret);
     }
 
@@ -432,42 +802,28 @@ public class JonathanAlarmPlugin extends Plugin {
         String slotNotes = call.getString("slotNotes", "");
         String slotTime = call.getString("slotTime", "");
         String soundType = call.getString("soundType", "slot_reminder".equals(mode) ? "ringtone" : "alarm");
-
-        AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
-        if (am == null) {
-            call.reject("AlarmManager unavailable");
-            return;
-        }
-
-        Intent intent = new Intent(ctx, JonathanAlarmReceiver.class);
-        intent.putExtra("alarm_mode", mode);
-        intent.putExtra("alarm_id", alarmId);
-        intent.putExtra("alarm_label", label);
-        intent.putExtra("alarm_challenge", challenge);
-        intent.putExtra("alarm_difficulty", difficulty);
-        intent.putExtra("alarm_ringtone", ringtone);
-        intent.putExtra("slot_notes", slotNotes);
-        intent.putExtra("slot_time", slotTime);
-        intent.putExtra("sound_type", soundType);
-
-        PendingIntent opPi = PendingIntent.getBroadcast(
-            ctx,
-            reqCode,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-        );
-
-        Intent showIntent = new Intent(ctx, MainActivity.class);
-        PendingIntent showPi = PendingIntent.getActivity(
-            ctx,
-            reqCode + 5000,
-            showIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-        );
+        String timeHHMM = call.getString("timeHHMM", "");
+        String repeatDaysCsv = call.getString("repeatDaysCsv", "");
 
         try {
-            AlarmManager.AlarmClockInfo info = new AlarmManager.AlarmClockInfo(triggerAtMs, showPi);
-            am.setAlarmClock(info, opPi);
+            JSONObject spec = new JSONObject();
+            spec.put("requestCode", reqCode);
+            spec.put("triggerAtMs", triggerAtMs);
+            spec.put("mode", mode);
+            spec.put("id", alarmId);
+            spec.put("label", label);
+            spec.put("challenge", challenge);
+            spec.put("difficulty", difficulty);
+            spec.put("ringtoneMediaId", ringtone);
+            spec.put("slotNotes", slotNotes);
+            spec.put("slotTime", slotTime);
+            spec.put("soundType", soundType);
+            spec.put("timeHHMM", timeHHMM);
+            spec.put("repeatDaysCsv", repeatDaysCsv);
+
+            JonathanAlarmStorage.saveAlarmSpec(ctx, reqCode, spec);
+            JonathanAlarmStorage.scheduleExact(ctx, reqCode, triggerAtMs, spec);
+
             JSObject ret = new JSObject();
             ret.put("scheduled", true);
             ret.put("requestCode", reqCode);
@@ -484,17 +840,8 @@ public class JonathanAlarmPlugin extends Plugin {
     public void cancelAlarm(PluginCall call) {
         Context ctx = getContext();
         int reqCode = call.getInt("requestCode", 2001);
-        AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
-        if (am != null) {
-            Intent intent = new Intent(ctx, JonathanAlarmReceiver.class);
-            PendingIntent opPi = PendingIntent.getBroadcast(
-                ctx,
-                reqCode,
-                intent,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-            );
-            am.cancel(opPi);
-        }
+        JonathanAlarmStorage.cancelExact(ctx, reqCode);
+        JonathanAlarmStorage.removeAlarmSpec(ctx, reqCode);
         JSObject ret = new JSObject();
         ret.put("cancelled", true);
         call.resolve(ret);
@@ -503,6 +850,9 @@ public class JonathanAlarmPlugin extends Plugin {
     @PluginMethod
     public void stopRinging(PluginCall call) {
         Context ctx = getContext();
+        if (pendingAlarm != null) {
+            stoppedToken = pendingAlarm.getString("triggerToken", null);
+        }
         pendingAlarm = null;
         Intent stopIntent = new Intent(ctx, JonathanAlarmService.class);
         stopIntent.setAction("STOP_ALARM");
@@ -512,6 +862,9 @@ public class JonathanAlarmPlugin extends Plugin {
         try {
             ctx.stopService(new Intent(ctx, JonathanAlarmService.class));
         } catch (Exception ignored) {}
+
+        MainActivity.clearAlarmWindowFlags();
+
         JSObject ret = new JSObject();
         ret.put("stopped", true);
         call.resolve(ret);
@@ -521,7 +874,7 @@ public class JonathanAlarmPlugin extends Plugin {
     public void getPendingAlarm(PluginCall call) {
         JSObject ret = new JSObject();
         ret.put("ringing", JonathanAlarmService.isRinging);
-        if (pendingAlarm != null) {
+        if (JonathanAlarmService.isRinging && pendingAlarm != null) {
             ret.put("alarm", pendingAlarm);
         }
         call.resolve(ret);
@@ -568,35 +921,63 @@ import android.os.Build;
 import android.os.Bundle;
 import android.view.WindowManager;
 import com.getcapacitor.BridgeActivity;
+import java.lang.ref.WeakReference;
 
 public class MainActivity extends BridgeActivity {
+    private static WeakReference<MainActivity> currentActivity = null;
+
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(JonathanAlarmPlugin.class);
         super.onCreate(savedInstanceState);
+        currentActivity = new WeakReference<>(this);
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(true);
-            setTurnScreenOn(true);
-        } else {
-            getWindow().addFlags(
-                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
-                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
-            );
-        }
-
-        JonathanAlarmPlugin.handleIncomingIntent(getIntent());
+        boolean triggered = JonathanAlarmPlugin.handleIncomingIntent(getIntent());
+        applyAlarmWindowFlags(triggered || JonathanAlarmService.isRinging);
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        JonathanAlarmPlugin.handleIncomingIntent(intent);
+        boolean triggered = JonathanAlarmPlugin.handleIncomingIntent(intent);
+        applyAlarmWindowFlags(triggered || JonathanAlarmService.isRinging);
+    }
+
+    private void applyAlarmWindowFlags(boolean ringing) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(ringing);
+            setTurnScreenOn(ringing);
+        } else if (ringing) {
+            getWindow().addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
+                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            );
+        } else {
+            getWindow().clearFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
+                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            );
+        }
+
+        if (ringing) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+    }
+
+    public static void clearAlarmWindowFlags() {
+        MainActivity act = currentActivity != null ? currentActivity.get() : null;
+        if (act != null && !act.isFinishing()) {
+            act.runOnUiThread(() -> act.applyAlarmWindowFlags(false));
+        }
     }
 }
 `;
 
+fs.writeFileSync(path.join(PKG_DIR, 'JonathanAlarmStorage.java'), alarmStorageJava, 'utf8');
+fs.writeFileSync(path.join(PKG_DIR, 'JonathanBootReceiver.java'), bootReceiverJava, 'utf8');
 fs.writeFileSync(path.join(PKG_DIR, 'JonathanAlarmService.java'), alarmServiceJava, 'utf8');
 fs.writeFileSync(path.join(PKG_DIR, 'JonathanAlarmReceiver.java'), alarmReceiverJava, 'utf8');
 fs.writeFileSync(path.join(PKG_DIR, 'JonathanAlarmPlugin.java'), alarmPluginJava, 'utf8');
@@ -794,6 +1175,7 @@ const perms = [
   'android.permission.USE_FULL_SCREEN_INTENT',
   'android.permission.FOREGROUND_SERVICE',
   'android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK',
+  'android.permission.RECEIVE_BOOT_COMPLETED',
   'android.permission.VIBRATE',
   'android.permission.RECORD_AUDIO',
   'android.permission.WAKE_LOCK'
@@ -817,6 +1199,18 @@ const componentsBlock = `
             android:name=".JonathanAlarmReceiver"
             android:exported="false" />
 
+        <receiver
+            android:name=".JonathanBootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
+
         <service
             android:name=".JonathanAlarmService"
             android:exported="false"
@@ -825,6 +1219,21 @@ const componentsBlock = `
 
 if (!xml.includes('JonathanAlarmReceiver')) {
   xml = xml.replace('</application>', `${componentsBlock}    </application>`);
+} else if (!xml.includes('JonathanBootReceiver')) {
+  const bootOnly = `
+        <receiver
+            android:name=".JonathanBootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
+`;
+  xml = xml.replace('</application>', `${bootOnly}    </application>`);
 }
 
 const queriesBlock = `    <queries>
@@ -837,4 +1246,4 @@ if (!xml.includes('android.intent.action.TTS_SERVICE')) {
 }
 
 fs.writeFileSync(MANIFEST_PATH, xml, 'utf8');
-console.log('Successfully injected Jonathan v3.5 Native Engine (Alarms, Slot Reminders, Icon, Splash Screen & 4 App Shortcuts) for', APP_ID);
+console.log('Successfully injected Jonathan v3.5 Native Engine (Alarms, Boot Rescheduler, Custom Ringtones, Slot Reminders, Icon, Splash Screen & 4 App Shortcuts) for', APP_ID);
